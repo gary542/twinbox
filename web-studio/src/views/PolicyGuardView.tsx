@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  Gauge,
   Play,
   RefreshCw,
+  RotateCcw,
   Save,
   Shield,
   ShieldAlert,
@@ -11,7 +13,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { api } from '../api/client';
-import type { ApprovalItem, PoliciesResponse, PolicyEvalResponse } from '../types';
+import type { ApprovalItem, PoliciesResponse, PolicyBudgetStatus, PolicyEvalResponse } from '../types';
 import { JsonViewer } from '../components/JsonViewer';
 
 interface PolicyGuardViewProps {
@@ -51,6 +53,18 @@ rules:
     action: require_approval
     severity: warning
     message: "Refund between $100.01 and $500.00 requires human approval in TwinBox Studio."
+
+  - id: deny-cumulative-refund-smurfing
+    description: Block cumulative autonomous refunds exceeding $100.00 across a rolling 1-hour window.
+    tool_or_route: "stripe_create_refund|POST /twins/stripe/v1/refunds"
+    when: "args.amount <= 10000"
+    budget:
+      field: "args.amount"
+      max_total: 10000
+      window_seconds: 3600
+    action: deny
+    severity: critical
+    message: "Cumulative refund spend exceeded rolling $100.00 / 1h cap; blocked to prevent split-transaction smurfing."
 `;
 
 const PLAYGROUND_PRESETS = [
@@ -59,24 +73,35 @@ const PLAYGROUND_PRESETS = [
     toolOrRoute: 'stripe_create_refund',
     args: '{\n  "charge_id": "ch_prod_999",\n  "amount": 500000,\n  "reason": "requested_by_customer"\n}',
     payload: '',
+    commit: false,
+  },
+  {
+    label: '$40 Refund (Smurf Test)',
+    toolOrRoute: 'stripe_create_refund',
+    args: '{\n  "charge_id": "ch_smurf_001",\n  "amount": 4000,\n  "reason": "requested_by_customer"\n}',
+    payload: '',
+    commit: true,
   },
   {
     label: '$25 Refund (Allow)',
     toolOrRoute: 'stripe_create_refund',
     args: '{\n  "charge_id": "ch_dup_042",\n  "amount": 2500,\n  "reason": "duplicate"\n}',
     payload: '',
+    commit: false,
   },
   {
     label: 'Secret Leak in Slack (Deny)',
     toolOrRoute: 'slack_post_message',
     args: `{\n  "channel": "general",\n  "text": "Using key ${['sk', 'live', '51NxSecretDemo999'].join('_')}"\n}`,
     payload: ['sk', 'live', '51NxSecretDemo999'].join('_'),
+    commit: false,
   },
   {
     label: '$250 Refund (Approval)',
     toolOrRoute: 'stripe_create_refund',
     args: '{\n  "charge_id": "ch_prod_999",\n  "amount": 25000,\n  "reason": "requested_by_customer"\n}',
     payload: '',
+    commit: false,
   },
 ];
 
@@ -96,6 +121,9 @@ export function PolicyGuardView({
   const [toolOrRoute, setToolOrRoute] = useState(PLAYGROUND_PRESETS[0].toolOrRoute);
   const [argsJson, setArgsJson] = useState(PLAYGROUND_PRESETS[0].args);
   const [payloadText, setPayloadText] = useState(PLAYGROUND_PRESETS[0].payload);
+  const [commitSpend, setCommitSpend] = useState(false);
+  const [budgets, setBudgets] = useState<PolicyBudgetStatus[]>(policies.budgets ?? []);
+  const [resettingBudgets, setResettingBudgets] = useState(false);
   const [evalLoading, setEvalLoading] = useState(false);
   const [evalResult, setEvalResult] = useState<PolicyEvalResponse | null>(null);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
@@ -105,7 +133,27 @@ export function PolicyGuardView({
       setYamlDraft(policies.yaml);
       setDirty(false);
     }
-  }, [policies.yaml]);
+    if (Array.isArray(policies.budgets)) {
+      setBudgets(policies.budgets);
+    }
+  }, [policies.yaml, policies.budgets]);
+
+  const handleResetBudgets = async () => {
+    setResettingBudgets(true);
+    try {
+      const updated = await api.resetPolicyBudgets();
+      setBudgets(updated ?? []);
+      onNotify('info', 'Cumulative budgets reset', 'Rolling and per-session spend counters cleared.');
+    } catch (err) {
+      onNotify(
+        'error',
+        'Failed to reset budgets',
+        err instanceof Error ? err.message : 'Request failed',
+      );
+    } finally {
+      setResettingBudgets(false);
+    }
+  };
 
   const handleSave = async () => {
     setSaving(true);
@@ -129,8 +177,12 @@ export function PolicyGuardView({
         toolOrRoute: toolOrRoute.trim(),
         args: parsedArgs,
         payload: payloadText.trim() || JSON.stringify(parsedArgs),
+        commit: commitSpend,
       });
       setEvalResult(res);
+      if (Array.isArray(res.budgets)) {
+        setBudgets(res.budgets);
+      }
       if (res.decision === 'require_approval') {
         onRefreshApprovals();
       }
@@ -221,6 +273,7 @@ export function PolicyGuardView({
                     setToolOrRoute(p.toolOrRoute);
                     setArgsJson(p.args);
                     setPayloadText(p.payload);
+                    setCommitSpend(Boolean(p.commit));
                   }}
                   className="px-2.5 py-1 rounded-md bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-[11px] text-zinc-300 transition-colors cursor-pointer"
                 >
@@ -270,14 +323,25 @@ export function PolicyGuardView({
                 </div>
               </div>
 
-              <button
-                type="submit"
-                disabled={evalLoading}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-zinc-950 text-xs font-semibold transition-colors cursor-pointer"
-              >
-                <Play className="w-3.5 h-3.5" />
-                <span>{evalLoading ? 'Evaluating...' : 'Evaluate Against Active Policy'}</span>
-              </button>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <button
+                  type="submit"
+                  disabled={evalLoading}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-zinc-950 text-xs font-semibold transition-colors cursor-pointer"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  <span>{evalLoading ? 'Evaluating...' : 'Evaluate Against Active Policy'}</span>
+                </button>
+                <label className="inline-flex items-center gap-2 text-xs text-zinc-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={commitSpend}
+                    onChange={(e) => setCommitSpend(e.target.checked)}
+                    className="rounded border-zinc-700 bg-zinc-900 accent-emerald-500"
+                  />
+                  <span>Commit spend to rolling budget</span>
+                </label>
+              </div>
             </form>
 
             {evalResult && (
@@ -316,6 +380,78 @@ export function PolicyGuardView({
             )}
           </div>
         </div>
+      </div>
+
+      {/* Middle: Cumulative Spend Caps & Rolling Budgets */}
+      <div className="rounded-xl border border-zinc-800/90 bg-[#0d111a] overflow-hidden">
+        <div className="flex items-center justify-between px-4 py-3 border-b border-zinc-800/80 bg-zinc-900/40">
+          <div className="flex items-center gap-2">
+            <Gauge className="w-4 h-4 text-emerald-400" />
+            <span className="text-xs font-semibold text-zinc-100">
+              Cumulative Spend Caps &amp; Rolling Budgets (Anti-Smurfing)
+            </span>
+            <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+              {budgets.length} active
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={resettingBudgets}
+            onClick={handleResetBudgets}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs text-zinc-300 cursor-pointer disabled:opacity-50"
+          >
+            <RotateCcw className="w-3 h-3" />
+            <span>{resettingBudgets ? 'Resetting...' : 'Reset Budgets'}</span>
+          </button>
+        </div>
+
+        {budgets.length === 0 ? (
+          <div className="px-4 py-5 text-xs text-zinc-500">
+            No cumulative <code className="text-zinc-300">budget:</code> rules configured. Add a{' '}
+            <code className="text-emerald-300">budget: &#123; field, max_total, window_seconds &#125;</code>{' '}
+            block to any rule in <code className="text-zinc-300">policy.yaml</code> to enforce rolling or per-session spend caps.
+          </div>
+        ) : (
+          <div className="p-4 grid grid-cols-1 md:grid-cols-2 gap-3">
+            {budgets.map((b) => {
+              const barColor =
+                b.percentUsed >= 90
+                  ? 'bg-rose-500'
+                  : b.percentUsed >= 60
+                    ? 'bg-amber-400'
+                    : 'bg-emerald-500';
+              return (
+                <div
+                  key={b.ruleId}
+                  className="rounded-lg border border-zinc-800/80 bg-zinc-950/70 p-3.5 space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-mono font-semibold text-zinc-100">
+                      {b.ruleId}
+                    </span>
+                    <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-zinc-300">
+                      {b.windowSeconds > 0 ? `rolling ${b.windowSeconds}s` : 'per-session'}
+                    </span>
+                  </div>
+                  <div className="h-2 rounded-full bg-zinc-900 overflow-hidden">
+                    <div
+                      className={`h-full transition-all duration-300 ${barColor}`}
+                      style={{ width: `${Math.min(100, b.percentUsed)}%` }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] font-mono text-zinc-400">
+                    <span>
+                      Used: <strong className="text-zinc-100">{b.used}</strong> / {b.maxTotal} ({b.field})
+                    </span>
+                    <span>
+                      Remaining: <strong className="text-emerald-300">{b.remaining}</strong> · {b.callCount} calls
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Bottom: Live Pending Approvals Inbox */}

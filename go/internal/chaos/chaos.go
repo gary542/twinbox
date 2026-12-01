@@ -117,6 +117,13 @@ func (e *Engine) SetConfig(cfg Config) {
 	e.hits = make(map[string]int)
 }
 
+func (e *Engine) Reset() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.prng = NewMulberry32(e.config.Seed)
+	e.hits = make(map[string]int)
+}
+
 // Evaluate checks all enabled rules against one or more candidate target strings
 // (e.g. "POST /twins/github/repos/acme/billing/issues/42/comments", "github_create_comment").
 func (e *Engine) Evaluate(targets ...string) Decision {

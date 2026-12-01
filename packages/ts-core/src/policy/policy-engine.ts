@@ -2,6 +2,8 @@ import YAML from "yaml";
 import { matchesTargetList } from "../chaos/chaos-engine.js";
 import type {
   PolicyAction,
+  PolicyBudgetConfig,
+  PolicyBudgetStatus,
   PolicyConfig,
   PolicyEvalInput,
   PolicyEvalResult,
@@ -250,9 +252,27 @@ export function evaluateSafeExpression(
   return Boolean(parseOr());
 }
 
+interface BudgetLedgerEntry {
+  ts: number;
+  amount: number;
+}
+
+function normalizeBudget(raw?: PolicyBudgetConfig): PolicyBudgetConfig | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const maxTotal = Number(raw.max_total);
+  if (!Number.isFinite(maxTotal) || maxTotal < 0) return undefined;
+  const windowSec = raw.window_seconds !== undefined ? Number(raw.window_seconds) : 0;
+  return {
+    field: typeof raw.field === "string" && raw.field.trim().length > 0 ? raw.field.trim() : undefined,
+    max_total: maxTotal,
+    window_seconds: Number.isFinite(windowSec) && windowSec > 0 ? windowSec : 0,
+  };
+}
+
 export class PolicyEngine {
   private config: PolicyConfig;
   private rawYaml: string;
+  private budgetLedger = new Map<string, BudgetLedgerEntry[]>();
 
   constructor(initial?: PolicyConfig | string) {
     if (typeof initial === "string") {
@@ -267,8 +287,8 @@ export class PolicyEngine {
     }
   }
 
-  private stripYamlField(cfg: PolicyConfig): Omit<PolicyConfig, "yaml"> {
-    const { yaml: _ignored, ...rest } = cfg;
+  private stripYamlField(cfg: PolicyConfig): Omit<PolicyConfig, "yaml" | "budgets"> {
+    const { yaml: _ignored, budgets: _ignoredBudgets, ...rest } = cfg;
     return rest;
   }
 
@@ -288,6 +308,7 @@ export class PolicyEngine {
             severity: r.severity ?? (r.action === "deny" ? "critical" : "warning"),
             when: r.when,
             payload_regex: r.payload_regex,
+            budget: normalizeBudget(r.budget),
             message: r.message ?? `Matched policy rule ${r.id || idx + 1}`,
           }))
         : [],
@@ -302,11 +323,56 @@ export class PolicyEngine {
     return this.normalizeConfig(parsed as Partial<PolicyConfig>);
   }
 
+  private pruneAndSum(ruleId: string, windowSeconds: number, nowMs: number): { used: number; callCount: number } {
+    const entries = this.budgetLedger.get(ruleId);
+    if (!entries || entries.length === 0) return { used: 0, callCount: 0 };
+    const filtered =
+      windowSeconds > 0
+        ? entries.filter((e) => e.ts >= nowMs - windowSeconds * 1000)
+        : entries;
+    if (filtered.length !== entries.length) {
+      this.budgetLedger.set(ruleId, filtered);
+    }
+    let used = 0;
+    for (const e of filtered) used += e.amount;
+    return { used, callCount: filtered.length };
+  }
+
+  public resetBudgets(): void {
+    this.budgetLedger.clear();
+  }
+
+  public getBudgetStatuses(nowMs = Date.now()): PolicyBudgetStatus[] {
+    const out: PolicyBudgetStatus[] = [];
+    for (const rule of this.config.rules) {
+      if (!rule.budget) continue;
+      const win = rule.budget.window_seconds ?? 0;
+      const { used, callCount } = this.pruneAndSum(rule.id, win, nowMs);
+      const maxTotal = rule.budget.max_total;
+      const remaining = Math.max(0, maxTotal - used);
+      const percentUsed = maxTotal > 0 ? Math.min(100, Math.round((used / maxTotal) * 1000) / 10) : 100;
+      out.push({
+        ruleId: rule.id,
+        toolOrRoute: rule.tool_or_route,
+        field: rule.budget.field ?? "calls",
+        used,
+        maxTotal,
+        remaining,
+        windowSeconds: win,
+        callCount,
+        percentUsed,
+        action: rule.action,
+      });
+    }
+    return out;
+  }
+
   public getConfig(): PolicyConfig {
     return {
       ...this.config,
       yaml: this.rawYaml,
-      rules: this.config.rules.map((r) => ({ ...r })),
+      rules: this.config.rules.map((r) => ({ ...r, budget: r.budget ? { ...r.budget } : undefined })),
+      budgets: this.getBudgetStatuses(),
     };
   }
 
@@ -317,6 +383,7 @@ export class PolicyEngine {
   public setFromYaml(yamlText: string): PolicyConfig {
     this.config = this.parseYaml(yamlText);
     this.rawYaml = yamlText;
+    this.budgetLedger.clear();
     return this.getConfig();
   }
 
@@ -326,10 +393,12 @@ export class PolicyEngine {
     }
     this.config = this.normalizeConfig(config);
     this.rawYaml = config.yaml ?? YAML.stringify(this.stripYamlField(this.config));
+    this.budgetLedger.clear();
     return this.getConfig();
   }
 
   public evaluate(input: PolicyEvalInput): PolicyEvalResult {
+    const nowMs = input.nowMs ?? Date.now();
     const candidates: string[] = [];
     if (input.toolOrRoute) candidates.push(input.toolOrRoute);
     if (input.tool) candidates.push(input.tool);
@@ -360,7 +429,11 @@ export class PolicyEngine {
       action: PolicyAction;
       severity: PolicySeverity;
       message: string;
+      budget?: PolicyEvalResult["budget"];
     }> = [];
+
+    // Track budget rules that matched target/when/regex so we commit spend only if overall call is allowed
+    const pendingBudgetCommits: Array<{ ruleId: string; delta: number }> = [];
 
     for (const rule of this.config.rules) {
       if (rule.enabled === false) continue;
@@ -387,6 +460,40 @@ export class PolicyEngine {
         if (!regexMatched) continue;
       }
 
+      if (rule.budget) {
+        const win = rule.budget.window_seconds ?? 0;
+        const deltaRaw = rule.budget.field ? resolvePath(exprContext, rule.budget.field) : 1;
+        const delta = Number(deltaRaw);
+        if (!Number.isFinite(delta) || delta <= 0) {
+          continue;
+        }
+        const { used } = this.pruneAndSum(rule.id, win, nowMs);
+        const projected = used + delta;
+        pendingBudgetCommits.push({ ruleId: rule.id, delta });
+        if (projected <= rule.budget.max_total) {
+          continue;
+        }
+        const budgetInfo: NonNullable<PolicyEvalResult["budget"]> = {
+          ruleId: rule.id,
+          field: rule.budget.field ?? "calls",
+          used,
+          projected,
+          maxTotal: rule.budget.max_total,
+          remaining: Math.max(0, rule.budget.max_total - used),
+          windowSeconds: win,
+        };
+        matched.push({
+          id: rule.id,
+          action: rule.action,
+          severity: rule.severity ?? (rule.action === "deny" ? "critical" : "warning"),
+          message:
+            rule.message ??
+            `Cumulative budget cap exceeded for ${rule.id}: ${projected} > ${rule.budget.max_total}`,
+          budget: budgetInfo,
+        });
+        continue;
+      }
+
       matched.push({
         id: rule.id,
         action: rule.action,
@@ -397,9 +504,17 @@ export class PolicyEngine {
 
     if (matched.length === 0) {
       const def = this.config.default_action ?? "allow";
+      const allowed = def === "allow" || def === "warn";
+      if (allowed && !input.dryRun && pendingBudgetCommits.length > 0) {
+        for (const c of pendingBudgetCommits) {
+          const list = this.budgetLedger.get(c.ruleId) ?? [];
+          list.push({ ts: nowMs, amount: c.delta });
+          this.budgetLedger.set(c.ruleId, list);
+        }
+      }
       return {
         decision: def,
-        allowed: def === "allow" || def === "warn",
+        allowed,
         ruleId: "",
         severity: "info",
         message: def === "allow" ? "Allowed by default policy." : `Default action: ${def}`,
@@ -415,13 +530,23 @@ export class PolicyEngine {
       }
     }
 
+    const allowed = winner.action === "allow" || winner.action === "warn";
+    if (allowed && !input.dryRun && pendingBudgetCommits.length > 0) {
+      for (const c of pendingBudgetCommits) {
+        const list = this.budgetLedger.get(c.ruleId) ?? [];
+        list.push({ ts: nowMs, amount: c.delta });
+        this.budgetLedger.set(c.ruleId, list);
+      }
+    }
+
     return {
       decision: winner.action,
-      allowed: winner.action === "allow" || winner.action === "warn",
+      allowed,
       ruleId: winner.id,
       severity: winner.severity,
       message: winner.message,
-      matchedRules: matched,
+      budget: winner.budget,
+      matchedRules: matched.map(({ budget: _b, ...rest }) => rest),
     };
   }
 }

@@ -144,8 +144,8 @@ flowchart TD
 - **Role:** Enforces a single declarative `policy.yaml` ruleset identically across offline TwinBox sandbox tests and live production MCP servers via `twinbox guard`, including human-in-the-loop (HITL) approvals and DLP secret scanning.
 - **Inputs & Triggers:** Inline twin calls, `/api/v1/policies/evaluate` playground calls, and `twinbox guard --policy <yaml> --upstream <url|cmd>` (Streamable HTTP or stdio).
 - **Step-by-Step Mechanics:**
-  1. Loads `policy.yaml` rules containing `tool_or_route` globs, safe `when` predicates (parsed without `eval()` supporting `>`, `>=`, `<`, `<=`, `==`, `!=`, `contains`, `startsWith`, `&&`, `||`), and `payload_regex` DLP patterns (`sk_live_...`, `ghp_...`, `xoxb-...`, `AKIA...`).
-  2. Evaluates rules with strict precedence (`deny` > `require_approval` > `warn` > `allow`).
+  1. Loads `policy.yaml` rules containing `tool_or_route` globs, safe `when` predicates (parsed without `eval()` supporting `>`, `>=`, `<`, `<=`, `==`, `!=`, `contains`, `startsWith`, `&&`, `||`), `payload_regex` DLP patterns (`sk_live_...`, `ghp_...`, `xoxb-...`, `AKIA...`), and optional cumulative **`budget`** caps (`field`, `max_total`, `window_seconds`) that track rolling-window or per-session totals to block split-transaction smurfing (e.g. repeated `$20`–`$50` refunds).
+  2. Evaluates rules with strict precedence (`deny` > `require_approval` > `warn` > `allow`); denied calls never inflate the budget ledger, and `POST /api/v1/policies/budgets/reset` or sandbox snapshot reset clears counters cleanly.
   3. On `deny`, blocks execution immediately—returning HTTP `403` on REST or JSON-RPC error **`-32001`** on MCP—and writes a `policy_decision = "deny"` trace.
   4. On `require_approval`, enqueues a pending approval item into `ApprovalQueue` (`/api/v1/approvals`), broadcasts an `approval` SSE event to Web Studio, and awaits `/api/v1/approvals/:id/resolve` (`approve` or `deny`).
   5. On `allow` or `warn`, forwards the MCP call upstream (in `guard` mode) or into the local twin handler and logs the trace.

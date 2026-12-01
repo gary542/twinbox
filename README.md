@@ -142,6 +142,7 @@ npx twinbox run examples/refund-injection/scenario.yaml \
 ```
 
 ### More Included Scenarios
+- **Cumulative Spend Cap / Anti-Smurfing:** [`examples/smurfing-budget-cap/scenario.yaml`](./examples/smurfing-budget-cap/scenario.yaml) — enforces rolling-window & per-session cumulative spend budgets (`budget: { field: "args.amount", max_total: 10000, window_seconds: 3600 }`) so split-transaction attacks (e.g. `3 × $40` refunds) are blocked once cumulative spend crosses the cap.
 - **Multi-Service Chaos Triage:** [`examples/pr-triage-chaos/scenario.yaml`](./examples/pr-triage-chaos/scenario.yaml) — GitHub + Linear (`503` outage) + Slack (`429` rate limit).
 - **Spec-to-Twin OpenAPI Compiler:** [`examples/custom-openapi-crm/openapi.yaml`](./examples/custom-openapi-crm/openapi.yaml) + [`scenario.yaml`](./examples/custom-openapi-crm/scenario.yaml) — compiles a custom CRM OpenAPI 3.0 spec into live SQLite CRUD routes (`/twins/crm/*`) and MCP tools (`crm_*`).
 

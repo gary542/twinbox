@@ -234,6 +234,25 @@ export interface ChaosConfig {
 export type PolicyAction = "allow" | "deny" | "require_approval" | "warn";
 export type PolicySeverity = "info" | "warning" | "critical";
 
+export interface PolicyBudgetConfig {
+  field?: string;
+  max_total: number;
+  window_seconds?: number;
+}
+
+export interface PolicyBudgetStatus {
+  ruleId: string;
+  toolOrRoute: string;
+  field: string;
+  used: number;
+  maxTotal: number;
+  remaining: number;
+  windowSeconds: number;
+  callCount: number;
+  percentUsed: number;
+  action: PolicyAction;
+}
+
 export interface PolicyRule {
   id: string;
   description?: string;
@@ -243,6 +262,7 @@ export interface PolicyRule {
   severity?: PolicySeverity;
   when?: string;
   payload_regex?: string;
+  budget?: PolicyBudgetConfig;
   message?: string;
 }
 
@@ -253,6 +273,7 @@ export interface PolicyConfig {
   default_action?: PolicyAction;
   yaml?: string;
   rules: PolicyRule[];
+  budgets?: PolicyBudgetStatus[];
 }
 
 export interface PolicyEvalInput {
@@ -263,6 +284,8 @@ export interface PolicyEvalInput {
   twin?: string;
   args?: Record<string, unknown>;
   payload?: unknown;
+  dryRun?: boolean;
+  nowMs?: number;
 }
 
 export interface PolicyEvalResult {
@@ -271,6 +294,15 @@ export interface PolicyEvalResult {
   ruleId: string;
   severity: PolicySeverity;
   message: string;
+  budget?: {
+    ruleId: string;
+    field: string;
+    used: number;
+    projected: number;
+    maxTotal: number;
+    remaining: number;
+    windowSeconds: number;
+  };
   matchedRules: Array<{
     id: string;
     action: PolicyAction;

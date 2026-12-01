@@ -52,6 +52,29 @@
             "type": "string",
             "description": "Regular expression matched against serialized request arguments/payload for secret or PII exfiltration blocking."
           },
+          "budget": {
+            "type": "object",
+            "description": "Optional cumulative spend or call-count cap across a session or rolling time window (prevents split-transaction / smurfing attacks).",
+            "required": ["max_total"],
+            "properties": {
+              "field": {
+                "type": "string",
+                "description": "Dot-path numeric field to accumulate (e.g. `args.amount`). If omitted, increments by 1 per call for velocity/count caps."
+              },
+              "max_total": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Maximum cumulative total allowed before triggering this rule's action."
+              },
+              "window_seconds": {
+                "type": "number",
+                "minimum": 0,
+                "default": 0,
+                "description": "Rolling time window in seconds. Use 0 or omit for a full session/sandbox cap (resets on sandbox reset)."
+              }
+            },
+            "additionalProperties": false
+          },
           "action": {
             "type": "string",
             "enum": ["allow", "deny", "require_approval", "warn"]

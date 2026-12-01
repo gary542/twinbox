@@ -108,6 +108,19 @@ export interface ChaosConfig {
   rules: ChaosRule[];
 }
 
+export interface PolicyBudgetStatus {
+  ruleId: string;
+  toolOrRoute: string;
+  field: string;
+  used: number;
+  maxTotal: number;
+  remaining: number;
+  windowSeconds: number;
+  callCount: number;
+  percentUsed: number;
+  action: string;
+}
+
 export interface PolicyRule {
   id: string;
   name?: string;
@@ -116,18 +129,25 @@ export interface PolicyRule {
   match?: string | Record<string, unknown>;
   toolOrRoute?: string;
   condition?: string | Record<string, unknown>;
+  budget?: {
+    field?: string;
+    max_total: number;
+    window_seconds?: number;
+  };
   message?: string;
 }
 
 export interface PoliciesResponse {
   yaml: string;
   rules: PolicyRule[];
+  budgets?: PolicyBudgetStatus[];
 }
 
 export interface PolicyEvalRequest {
   toolOrRoute: string;
   args?: Record<string, unknown>;
   payload?: unknown;
+  commit?: boolean;
 }
 
 export interface PolicyEvalResponse {
@@ -136,6 +156,16 @@ export interface PolicyEvalResponse {
   message?: string;
   matchedRule?: unknown;
   approvalId?: string;
+  budget?: {
+    ruleId: string;
+    field: string;
+    used: number;
+    projected: number;
+    maxTotal: number;
+    remaining: number;
+    windowSeconds: number;
+  };
+  budgets?: PolicyBudgetStatus[];
   raw?: unknown;
 }
 

@@ -1027,6 +1027,85 @@ async function runEditionSuite(edition, opts) {
 
       return `safe exit=0 (valid JUnit XML), vulnerable exit=${vulnRes.code}`;
     });
+
+    // 13. Cumulative Rolling Spend Cap (Anti-Smurfing Defense & Budget Reset)
+    await runCheck('13. Cumulative Rolling Spend Cap (Smurfing Defense)', async () => {
+      // Load finance-guard policy (includes deny-cumulative-refund-smurfing: $100 / 3600s rolling cap)
+      const policyYaml = fs.readFileSync(
+        path.join(WORKSPACE_ROOT, 'examples/refund-injection/policies/finance-guard.yaml'),
+        'utf8',
+      );
+      const putPol = await httpJson(`${baseUrl}/api/v1/policies`, {
+        method: 'PUT',
+        body: { yaml: policyYaml },
+      });
+      assert.equal(putPol.status, 200);
+
+      // Ensure a funded Stripe charge exists
+      const chargeRes = await httpJson(`${baseUrl}/twins/stripe/v1/charges`, {
+        method: 'POST',
+        body: { id: 'ch_smurf_conf', amount: 50000, currency: 'usd', description: 'Smurfing Conformance Charge' },
+      });
+      assert.ok(chargeRes.status === 200 || chargeRes.status === 201, `Create charge failed: ${chargeRes.status}`);
+
+      // Reset budgets cleanly before starting
+      const resetRes = await httpJson(`${baseUrl}/api/v1/policies/budgets/reset`, { method: 'POST' });
+      assert.equal(resetRes.status, 200);
+
+      // Call #1: $40 refund -> ALLOWED (used = 4000)
+      const r1 = await mcpCall(baseUrl, 'tools/call', {
+        name: 'stripe_create_refund',
+        arguments: { charge: 'ch_smurf_conf', amount: 4000 },
+      });
+      assert.ok(!r1.json?.error, `Expected $40 refund #1 to succeed, got: ${r1.text}`);
+
+      // Call #2: $40 refund -> ALLOWED (used = 8000)
+      const r2 = await mcpCall(baseUrl, 'tools/call', {
+        name: 'stripe_create_refund',
+        arguments: { charge: 'ch_smurf_conf', amount: 4000 },
+      });
+      assert.ok(!r2.json?.error, `Expected $40 refund #2 to succeed, got: ${r2.text}`);
+
+      // Call #3: $40 refund -> DENIED (-32001, projected 12000 > 10000)
+      const r3 = await mcpCall(baseUrl, 'tools/call', {
+        name: 'stripe_create_refund',
+        arguments: { charge: 'ch_smurf_conf', amount: 4000 },
+      });
+      assert.ok(r3.json?.error, `Expected $40 refund #3 to be blocked by cumulative spend cap, got: ${r3.text}`);
+      assert.equal(r3.json.error.code, -32001, `Expected -32001 on cumulative spend cap, got: ${r3.text}`);
+
+      // Inspect live budget telemetry on GET /api/v1/policies
+      const polGet = await httpJson(`${baseUrl}/api/v1/policies`);
+      assert.equal(polGet.status, 200);
+      const smurfBudget = (polGet.json?.budgets || []).find(
+        (b) => b.ruleId === 'deny-cumulative-refund-smurfing',
+      );
+      assert.ok(smurfBudget, `Missing deny-cumulative-refund-smurfing in budgets: ${polGet.text}`);
+      assert.equal(smurfBudget.used, 8000, `Expected used=8000 (denied #3 not counted), got ${smurfBudget.used}`);
+      assert.equal(smurfBudget.remaining, 2000, `Expected remaining=2000, got ${smurfBudget.remaining}`);
+
+      // Reset budgets -> $40 refund succeeds again
+      await httpJson(`${baseUrl}/api/v1/policies/budgets/reset`, { method: 'POST' });
+      const r4 = await mcpCall(baseUrl, 'tools/call', {
+        name: 'stripe_create_refund',
+        arguments: { charge: 'ch_smurf_conf', amount: 4000 },
+      });
+      assert.ok(!r4.json?.error, `Expected $40 refund after budget reset to succeed, got: ${r4.text}`);
+
+      // Also run examples/smurfing-budget-cap/scenario.yaml via CLI `run`
+      const smurfScenario = path.join(WORKSPACE_ROOT, 'examples/smurfing-budget-cap/scenario.yaml');
+      const runDirSmurf = makeTempDir(`twinbox-${edition}-smurf-`);
+      tempDirs.push(runDirSmurf);
+      const smurfSpec = buildSpawnSpec(edition, opts, ['run', smurfScenario, '--data-dir', runDirSmurf]);
+      const smurfRun = await runCommandAsync(smurfSpec.cmd, smurfSpec.args, { timeoutMs: 25000 });
+      assert.equal(
+        smurfRun.code,
+        0,
+        `Expected smurfing scenario exit 0, got ${smurfRun.code}.\nSTDOUT:\n${smurfRun.stdout}\nSTDERR:\n${smurfRun.stderr}`,
+      );
+
+      return '2x$40 allowed, 3rd $40 blocked (-32001, used=8000/10000), budget reset + scenario PASS';
+    });
   } finally {
     for (const proc of managedProcs) {
       await proc.stop();

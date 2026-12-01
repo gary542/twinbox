@@ -344,6 +344,7 @@ export const api = {
         : Array.isArray(data.policies)
           ? (data.policies as PoliciesResponse['rules'])
           : [],
+      budgets: Array.isArray(data.budgets) ? (data.budgets as PoliciesResponse['budgets']) : [],
     };
   },
 
@@ -355,7 +356,15 @@ export const api = {
     return {
       yaml: String(data.yaml ?? data.raw ?? yaml),
       rules: Array.isArray(data.rules) ? (data.rules as PoliciesResponse['rules']) : [],
+      budgets: Array.isArray(data.budgets) ? (data.budgets as PoliciesResponse['budgets']) : [],
     };
+  },
+
+  async resetPolicyBudgets(): Promise<PoliciesResponse['budgets']> {
+    const data = await requestJson<Record<string, unknown>>('/policies/budgets/reset', {
+      method: 'POST',
+    });
+    return Array.isArray(data.budgets) ? (data.budgets as PoliciesResponse['budgets']) : [];
   },
 
   async evaluatePolicy(req: PolicyEvalRequest): Promise<PolicyEvalResponse> {
@@ -369,6 +378,8 @@ export const api = {
       message: (data.message ?? data.reason) as string | undefined,
       matchedRule: data.matchedRule ?? data.matched_rule,
       approvalId: (data.approvalId ?? data.approval_id) as string | undefined,
+      budget: data.budget as PolicyEvalResponse['budget'],
+      budgets: Array.isArray(data.budgets) ? (data.budgets as PolicyEvalResponse['budgets']) : undefined,
       raw: data,
     };
   },

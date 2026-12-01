@@ -625,6 +625,12 @@ func (s *Server) handleStudioAPI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+	case path == "/policies/budgets/reset" && r.Method == http.MethodPost:
+		s.Policy.ResetBudgets()
+		doc := s.Policy.GetDocument()
+		s.Events.Publish("policy", doc)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "budgets": doc.Budgets})
+
 	case path == "/policies/evaluate" && r.Method == http.MethodPost:
 		var rawMap map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&rawMap); err != nil {
@@ -636,6 +642,7 @@ func (s *Server) handleStudioAPI(w http.ResponseWriter, r *http.Request) {
 			toolOrRoute, _ = rawMap["tool_or_route"].(string)
 		}
 		args, _ := rawMap["args"].(map[string]any)
+		commit, _ := rawMap["commit"].(bool)
 		var payloadStr string
 		if pv, ok := rawMap["payload"]; ok && pv != nil {
 			if ps, ok := pv.(string); ok {
@@ -649,8 +656,16 @@ func (s *Server) handleStudioAPI(w http.ResponseWriter, r *http.Request) {
 			ToolOrRoute: toolOrRoute,
 			Args:        args,
 			Payload:     payloadStr,
+			DryRun:      !commit,
 		})
-		writeJSON(w, http.StatusOK, res)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"decision": res.Decision,
+			"ruleId":   res.RuleID,
+			"severity": res.Severity,
+			"message":  res.Message,
+			"budget":   res.Budget,
+			"budgets":  s.Policy.GetBudgetStatuses(),
+		})
 
 	case path == "/approvals" && r.Method == http.MethodGet:
 		s.mu.Lock()
@@ -839,6 +854,8 @@ func (s *Server) handleSandboxRoutes(w http.ResponseWriter, r *http.Request, res
 			writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
+		s.Chaos.Reset()
+		s.Policy.ResetBudgets()
 		durMs := float64(time.Since(start).Microseconds()) / 1000.0
 		s.Events.Publish("reset", map[string]any{"sandboxId": sandboxID, "label": body.Label, "durationMs": durMs})
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "label": body.Label, "durationMs": durMs})

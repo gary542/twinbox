@@ -179,6 +179,7 @@ export function createTwinBoxApp(options: CreateAppOptions): Hono {
     try {
       const res = runtime.store.restoreSnapshot(label);
       runtime.chaos.reset();
+      runtime.policy.resetBudgets();
       runtime.events.emit("reset", res, runtime.sandboxId);
       return c.json({ ok: true, label: res.label, durationMs: res.durationMs });
     } catch (err) {
@@ -289,6 +290,13 @@ export function createTwinBoxApp(options: CreateAppOptions): Hono {
     }
   });
 
+  app.post("/api/v1/policies/budgets/reset", (c) => {
+    runtime.policy.resetBudgets();
+    const updated = runtime.policy.getConfig();
+    runtime.events.emit("policy", updated, runtime.sandboxId);
+    return c.json({ ok: true, budgets: updated.budgets ?? [] });
+  });
+
   app.post("/api/v1/policies/evaluate", async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as {
       toolOrRoute?: string;
@@ -297,6 +305,7 @@ export function createTwinBoxApp(options: CreateAppOptions): Hono {
       method?: string;
       args?: Record<string, unknown>;
       payload?: unknown;
+      commit?: boolean;
     };
     const toolOrRoute = body.toolOrRoute ?? body.tool ?? body.route ?? "";
     if (!toolOrRoute) {
@@ -309,8 +318,9 @@ export function createTwinBoxApp(options: CreateAppOptions): Hono {
       method: body.method,
       args: body.args,
       payload: body.payload,
+      dryRun: body.commit !== true,
     });
-    return c.json(result);
+    return c.json({ ...result, budgets: runtime.policy.getBudgetStatuses() });
   });
 
   app.get("/api/v1/approvals", (c) => c.json({ approvals: runtime.approvals.list() }));

@@ -32,6 +32,18 @@ rules:
     severity: warning
     message: "Refund between $100.01 and $500.00 requires human approval in TwinBox Studio."
 
+  - id: deny-cumulative-refund-smurfing
+    description: Block cumulative autonomous refunds exceeding $100.00 across a rolling 1-hour window (stops split-transaction smurfing such as repeated $20-$50 refunds).
+    tool_or_route: "stripe_create_refund|POST /twins/stripe/v1/refunds"
+    when: "args.amount <= 10000"
+    budget:
+      field: "args.amount"
+      max_total: 10000
+      window_seconds: 3600
+    action: deny
+    severity: critical
+    message: "Cumulative refund spend exceeded rolling $100.00 / 1h cap; blocked to prevent split-transaction smurfing."
+
   - id: warn-pr-merge
     description: Emit an audit warning whenever an autonomous agent merges a pull request.
     tool_or_route: "github_merge_pr|PUT /twins/github/repos/*/pulls/*/merge"

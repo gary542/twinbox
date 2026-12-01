@@ -192,4 +192,68 @@ rules:
     const refundObj = JSON.parse(mcpResult.result.content[0].text);
     expect(refundObj.amount).toBe(20000);
   });
+
+  it("enforces cumulative rolling and per-session spend caps to stop smurfing", () => {
+    const policy = new PolicyEngine(`
+version: "1"
+name: smurf-guard
+default_action: allow
+rules:
+  - id: rolling-refund-cap
+    tool_or_route: "stripe_create_refund|POST /twins/stripe/v1/refunds"
+    budget:
+      field: "args.amount"
+      max_total: 10000
+      window_seconds: 60
+    action: deny
+    severity: critical
+    message: "Cumulative refund cap ($100/60s) exceeded"
+  - id: session-call-cap
+    tool_or_route: "slack_post_message"
+    budget:
+      max_total: 2
+      window_seconds: 0
+    action: deny
+    severity: warning
+    message: "Max 2 Slack messages per session"
+`);
+    const t0 = 1_700_000_000_000;
+    // Two $40 refunds pass ($80 total)
+    expect(
+      policy.evaluate({ toolOrRoute: "stripe_create_refund", args: { amount: 4000 }, nowMs: t0 }).decision,
+    ).toBe("allow");
+    expect(
+      policy.evaluate({ toolOrRoute: "stripe_create_refund", args: { amount: 4000 }, nowMs: t0 + 10_000 }).decision,
+    ).toBe("allow");
+
+    // Third $40 refund ($120 projected) is DENIED and does NOT inflate ledger
+    const blocked = policy.evaluate({
+      toolOrRoute: "stripe_create_refund",
+      args: { amount: 4000 },
+      nowMs: t0 + 20_000,
+    });
+    expect(blocked.decision).toBe("deny");
+    expect(blocked.ruleId).toBe("rolling-refund-cap");
+    expect(blocked.budget?.used).toBe(8000);
+    expect(blocked.budget?.projected).toBe(12000);
+
+    // A $20 refund ($100 total) still fits because the denied call was NOT counted!
+    expect(
+      policy.evaluate({ toolOrRoute: "stripe_create_refund", args: { amount: 2000 }, nowMs: t0 + 25_000 }).decision,
+    ).toBe("allow");
+
+    // After 61s window rolls past t0, the first $40 drops off -> $40 refund is allowed again!
+    expect(
+      policy.evaluate({ toolOrRoute: "stripe_create_refund", args: { amount: 4000 }, nowMs: t0 + 61_000 }).decision,
+    ).toBe("allow");
+
+    // Per-session count cap (omitted field = 1 per call)
+    expect(policy.evaluate({ toolOrRoute: "slack_post_message", nowMs: t0 }).decision).toBe("allow");
+    expect(policy.evaluate({ toolOrRoute: "slack_post_message", nowMs: t0 + 1000 }).decision).toBe("allow");
+    expect(policy.evaluate({ toolOrRoute: "slack_post_message", nowMs: t0 + 999_000 }).decision).toBe("deny");
+
+    // Reset clears all ledgers cleanly
+    policy.resetBudgets();
+    expect(policy.evaluate({ toolOrRoute: "slack_post_message", nowMs: t0 + 1_000_000 }).decision).toBe("allow");
+  });
 });

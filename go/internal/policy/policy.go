@@ -3,27 +3,59 @@ package policy
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
 	"github.com/twinbox-dev/twinbox/internal/chaos"
 )
 
+type BudgetConfig struct {
+	Field         string  `json:"field,omitempty" yaml:"field,omitempty"`
+	MaxTotal      float64 `json:"max_total" yaml:"max_total"`
+	WindowSeconds float64 `json:"window_seconds,omitempty" yaml:"window_seconds,omitempty"`
+}
+
+type BudgetStatus struct {
+	RuleID        string  `json:"ruleId"`
+	ToolOrRoute   string  `json:"toolOrRoute"`
+	Field         string  `json:"field"`
+	Used          float64 `json:"used"`
+	MaxTotal      float64 `json:"maxTotal"`
+	Remaining     float64 `json:"remaining"`
+	WindowSeconds float64 `json:"windowSeconds"`
+	CallCount     int     `json:"callCount"`
+	PercentUsed   float64 `json:"percentUsed"`
+	Action        string  `json:"action"`
+}
+
+type BudgetDecisionInfo struct {
+	RuleID        string  `json:"ruleId"`
+	Field         string  `json:"field"`
+	Used          float64 `json:"used"`
+	Projected     float64 `json:"projected"`
+	MaxTotal      float64 `json:"maxTotal"`
+	Remaining     float64 `json:"remaining"`
+	WindowSeconds float64 `json:"windowSeconds"`
+}
+
 type Rule struct {
-	ID           string `json:"id" yaml:"id"`
-	Description  string `json:"description,omitempty" yaml:"description,omitempty"`
-	Enabled      *bool  `json:"enabled,omitempty" yaml:"enabled,omitempty"`
-	ToolOrRoute  string `json:"tool_or_route" yaml:"tool_or_route"`
-	When         string `json:"when,omitempty" yaml:"when,omitempty"`
-	PayloadRegex string `json:"payload_regex,omitempty" yaml:"payload_regex,omitempty"`
-	Action       string `json:"action" yaml:"action"` // allow|deny|require_approval|warn
-	Severity     string `json:"severity,omitempty" yaml:"severity,omitempty"`
-	Message      string `json:"message,omitempty" yaml:"message,omitempty"`
+	ID           string        `json:"id" yaml:"id"`
+	Description  string        `json:"description,omitempty" yaml:"description,omitempty"`
+	Enabled      *bool         `json:"enabled,omitempty" yaml:"enabled,omitempty"`
+	ToolOrRoute  string        `json:"tool_or_route" yaml:"tool_or_route"`
+	When         string        `json:"when,omitempty" yaml:"when,omitempty"`
+	PayloadRegex string        `json:"payload_regex,omitempty" yaml:"payload_regex,omitempty"`
+	Budget       *BudgetConfig `json:"budget,omitempty" yaml:"budget,omitempty"`
+	Action       string        `json:"action" yaml:"action"` // allow|deny|require_approval|warn
+	Severity     string        `json:"severity,omitempty" yaml:"severity,omitempty"`
+	Message      string        `json:"message,omitempty" yaml:"message,omitempty"`
 }
 
 func (r Rule) IsEnabled() bool {
@@ -34,12 +66,13 @@ func (r Rule) IsEnabled() bool {
 }
 
 type Document struct {
-	Version       string `json:"version,omitempty" yaml:"version,omitempty"`
-	Name          string `json:"name,omitempty" yaml:"name,omitempty"`
-	Description   string `json:"description,omitempty" yaml:"description,omitempty"`
-	DefaultAction string `json:"default_action,omitempty" yaml:"default_action,omitempty"`
-	Rules         []Rule `json:"rules" yaml:"rules"`
-	YAML          string `json:"yaml,omitempty" yaml:"-"`
+	Version       string         `json:"version,omitempty" yaml:"version,omitempty"`
+	Name          string         `json:"name,omitempty" yaml:"name,omitempty"`
+	Description   string         `json:"description,omitempty" yaml:"description,omitempty"`
+	DefaultAction string         `json:"default_action,omitempty" yaml:"default_action,omitempty"`
+	Rules         []Rule         `json:"rules" yaml:"rules"`
+	YAML          string         `json:"yaml,omitempty" yaml:"-"`
+	Budgets       []BudgetStatus `json:"budgets,omitempty" yaml:"-"`
 }
 
 type EvalInput struct {
@@ -48,18 +81,27 @@ type EvalInput struct {
 	Route       string         `json:"route,omitempty"`
 	Args        map[string]any `json:"args,omitempty"`
 	Payload     string         `json:"payload,omitempty"`
+	DryRun      bool           `json:"dryRun,omitempty"`
+	NowMs       int64          `json:"nowMs,omitempty"`
 }
 
 type EvalResult struct {
-	Decision string `json:"decision"`
-	RuleID   string `json:"ruleId,omitempty"`
-	Severity string `json:"severity,omitempty"`
-	Message  string `json:"message,omitempty"`
+	Decision string              `json:"decision"`
+	RuleID   string              `json:"ruleId,omitempty"`
+	Severity string              `json:"severity,omitempty"`
+	Message  string              `json:"message,omitempty"`
+	Budget   *BudgetDecisionInfo `json:"budget,omitempty"`
+}
+
+type budgetLedgerEntry struct {
+	ts     int64
+	amount float64
 }
 
 type Engine struct {
-	mu  sync.RWMutex
-	doc Document
+	mu           sync.Mutex
+	doc          Document
+	budgetLedger map[string][]budgetLedgerEntry
 }
 
 func NewEngine(doc *Document) *Engine {
@@ -85,7 +127,10 @@ func NewEngine(doc *Document) *Engine {
 		b, _ := yaml.Marshal(d)
 		d.YAML = string(b)
 	}
-	return &Engine{doc: d}
+	return &Engine{
+		doc:          d,
+		budgetLedger: map[string][]budgetLedgerEntry{},
+	}
 }
 
 func ParseYAML(raw []byte) (*Document, error) {
@@ -114,13 +159,93 @@ func LoadFile(path string) (*Document, error) {
 	return ParseYAML(b)
 }
 
+func (e *Engine) pruneAndSumLocked(ruleID string, windowSeconds float64, nowMs int64) (float64, int) {
+	entries := e.budgetLedger[ruleID]
+	if len(entries) == 0 {
+		return 0, 0
+	}
+	if windowSeconds > 0 {
+		cutoff := nowMs - int64(windowSeconds*1000)
+		filtered := entries[:0]
+		for _, item := range entries {
+			if item.ts >= cutoff {
+				filtered = append(filtered, item)
+			}
+		}
+		e.budgetLedger[ruleID] = filtered
+		entries = filtered
+	}
+	var sum float64
+	for _, item := range entries {
+		sum += item.amount
+	}
+	return sum, len(entries)
+}
+
+func (e *Engine) ResetBudgets() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.budgetLedger = map[string][]budgetLedgerEntry{}
+}
+
+func (e *Engine) getBudgetStatusesLocked(nowMs int64) []BudgetStatus {
+	out := make([]BudgetStatus, 0)
+	for _, r := range e.doc.Rules {
+		if r.Budget == nil {
+			continue
+		}
+		win := r.Budget.WindowSeconds
+		if win < 0 {
+			win = 0
+		}
+		used, count := e.pruneAndSumLocked(r.ID, win, nowMs)
+		maxTotal := r.Budget.MaxTotal
+		rem := maxTotal - used
+		if rem < 0 {
+			rem = 0
+		}
+		pct := 100.0
+		if maxTotal > 0 {
+			pct = math.Min(100, math.Round((used/maxTotal)*1000)/10)
+		}
+		field := r.Budget.Field
+		if strings.TrimSpace(field) == "" {
+			field = "calls"
+		}
+		out = append(out, BudgetStatus{
+			RuleID:        r.ID,
+			ToolOrRoute:   r.ToolOrRoute,
+			Field:         field,
+			Used:          used,
+			MaxTotal:      maxTotal,
+			Remaining:     rem,
+			WindowSeconds: win,
+			CallCount:     count,
+			PercentUsed:   pct,
+			Action:        r.Action,
+		})
+	}
+	return out
+}
+
+func (e *Engine) GetBudgetStatuses(nowMs ...int64) []BudgetStatus {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := time.Now().UnixMilli()
+	if len(nowMs) > 0 && nowMs[0] > 0 {
+		now = nowMs[0]
+	}
+	return e.getBudgetStatusesLocked(now)
+}
+
 func (e *Engine) GetDocument() Document {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	rulesCopy := make([]Rule, len(e.doc.Rules))
 	copy(rulesCopy, e.doc.Rules)
 	d := e.doc
 	d.Rules = rulesCopy
+	d.Budgets = e.getBudgetStatusesLocked(time.Now().UnixMilli())
 	return d
 }
 
@@ -141,6 +266,7 @@ func (e *Engine) SetDocument(doc Document) {
 		doc.YAML = string(b)
 	}
 	e.doc = doc
+	e.budgetLedger = map[string][]budgetLedgerEntry{}
 }
 
 func actionPriority(action string) int {
@@ -160,11 +286,16 @@ func actionPriority(action string) int {
 
 // Evaluate evaluates an EvalInput against the active policy ruleset without eval().
 func (e *Engine) Evaluate(in EvalInput) EvalResult {
-	e.mu.RLock()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	nowMs := in.NowMs
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+
 	doc := e.doc
-	rules := make([]Rule, len(doc.Rules))
-	copy(rules, doc.Rules)
-	e.mu.RUnlock()
+	rules := doc.Rules
 
 	candidates := []string{}
 	if in.ToolOrRoute != "" {
@@ -193,6 +324,12 @@ func (e *Engine) Evaluate(in EvalInput) EvalResult {
 		"tool":    firstNonEmpty(in.Tool, in.ToolOrRoute),
 	}
 
+	type pendingCommit struct {
+		ruleID string
+		delta  float64
+	}
+	var commits []pendingCommit
+
 	var best *EvalResult
 	bestPrio := -1
 
@@ -215,6 +352,69 @@ func (e *Engine) Evaluate(in EvalInput) EvalResult {
 			}
 		}
 
+		if r.Budget != nil {
+			win := r.Budget.WindowSeconds
+			if win < 0 {
+				win = 0
+			}
+			delta := 1.0
+			field := strings.TrimSpace(r.Budget.Field)
+			if field != "" {
+				v := resolveValue(field, ctx)
+				f, ok := toFloat64(v)
+				if !ok || f <= 0 {
+					continue
+				}
+				delta = f
+			} else {
+				field = "calls"
+			}
+			used, _ := e.pruneAndSumLocked(r.ID, win, nowMs)
+			projected := used + delta
+			commits = append(commits, pendingCommit{ruleID: r.ID, delta: delta})
+			if projected <= r.Budget.MaxTotal {
+				continue
+			}
+			rem := r.Budget.MaxTotal - used
+			if rem < 0 {
+				rem = 0
+			}
+			sev := r.Severity
+			if sev == "" {
+				if r.Action == "deny" {
+					sev = "critical"
+				} else {
+					sev = "warning"
+				}
+			}
+			msg := r.Message
+			if msg == "" {
+				msg = fmt.Sprintf("Cumulative budget cap exceeded for %s: %.0f > %.0f", r.ID, projected, r.Budget.MaxTotal)
+			}
+			res := EvalResult{
+				Decision: r.Action,
+				RuleID:   r.ID,
+				Severity: sev,
+				Message:  msg,
+				Budget: &BudgetDecisionInfo{
+					RuleID:        r.ID,
+					Field:         field,
+					Used:          used,
+					Projected:     projected,
+					MaxTotal:      r.Budget.MaxTotal,
+					Remaining:     rem,
+					WindowSeconds: win,
+				},
+			}
+			prio := actionPriority(r.Action)
+			if prio > bestPrio {
+				bestPrio = prio
+				cp := res
+				best = &cp
+			}
+			continue
+		}
+
 		sev := r.Severity
 		if sev == "" {
 			sev = "warning"
@@ -233,14 +433,23 @@ func (e *Engine) Evaluate(in EvalInput) EvalResult {
 		}
 	}
 
+	var final EvalResult
 	if best != nil {
-		return *best
+		final = *best
+	} else {
+		def := doc.DefaultAction
+		if def == "" {
+			def = "allow"
+		}
+		final = EvalResult{Decision: def}
 	}
-	def := doc.DefaultAction
-	if def == "" {
-		def = "allow"
+
+	if (final.Decision == "allow" || final.Decision == "warn") && !in.DryRun && len(commits) > 0 {
+		for _, c := range commits {
+			e.budgetLedger[c.ruleID] = append(e.budgetLedger[c.ruleID], budgetLedgerEntry{ts: nowMs, amount: c.delta})
+		}
 	}
-	return EvalResult{Decision: def}
+	return final
 }
 
 func firstNonEmpty(vals ...string) string {
