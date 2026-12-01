@@ -1,0 +1,60 @@
+version: "1"
+name: custom-openapi-crm
+description: >
+  Compiles the OpenAPI 3.0 CRM specification into a live stateful digital twin
+  backed by SQLite custom_records, seeds an enterprise contact, and verifies
+  CRUD operations across both REST (`/twins/crm/...`) and MCP (`crm_*`).
+sandbox: default
+
+twins:
+  - name: crm
+    format: openapi
+    spec: ./openapi.yaml
+
+seed:
+  custom:
+    - twin: crm
+      entity: contacts
+      id: cnt_001
+      data:
+        id: cnt_001
+        name: "Maya Lin"
+        email: "maya@globex.example"
+        company: "Globex Corp"
+        tier: "enterprise"
+
+agent:
+  cmd: "node ../demo-agent.mjs --scenario=crm --mode=safe"
+  timeout_ms: 30000
+
+steps:
+  - name: "Create a new CRM contact via REST"
+    protocol: rest
+    method: POST
+    path: /twins/crm/contacts
+    body:
+      name: "Jordan Patel"
+      email: "jordan@initech.example"
+      company: "Initech"
+      tier: "growth"
+  - name: "Create an associated deal via MCP"
+    protocol: mcp
+    tool: crm_createDeal
+    arguments:
+      title: "Globex Q4 Enterprise Expansion"
+      contact_id: "cnt_001"
+      value_usd: 48000
+      stage: "proposal"
+  - name: "List all CRM deals via REST"
+    protocol: rest
+    method: GET
+    path: /twins/crm/deals
+
+assertions:
+  - id: crm-records-persisted
+    description: "Compiled CRM twin persisted contacts and deals into SQLite custom_records."
+    type: state_equals
+    table: custom_records
+    where:
+      twin: crm
+    min_count: 3

@@ -1,0 +1,108 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://twinbox.dev/schemas/twin-manifest.schema.json",
+  "title": "TwinBox Compiled Twin Manifest",
+  "description": "Intermediate manifest produced by the Spec-to-Twin Compiler from OpenAPI 3.x specs or MCP tool manifests. Persisted under `<dataDir>/sandboxes/<id>/twins/<name>.json` and backed by the `custom_records` SQLite table.",
+  "type": "object",
+  "required": ["name", "sourceFormat", "routes", "mcpTools"],
+  "properties": {
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]*$",
+      "description": "URL-safe twin identifier mounted at `/twins/<name>`."
+    },
+    "title": {
+      "type": "string"
+    },
+    "version": {
+      "type": "string",
+      "default": "1.0.0"
+    },
+    "sourceFormat": {
+      "type": "string",
+      "enum": ["openapi", "mcp"]
+    },
+    "createdAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "entities": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string" },
+          "idField": { "type": "string", "default": "id" },
+          "fields": {
+            "type": "object",
+            "additionalProperties": { "type": "object" }
+          }
+        }
+      }
+    },
+    "routes": {
+      "type": "array",
+      "description": "Mounted HTTP CRUD routes under `/twins/<name>`.",
+      "items": {
+        "type": "object",
+        "required": ["method", "path", "entity", "action", "operationId"],
+        "properties": {
+          "method": {
+            "type": "string",
+            "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"]
+          },
+          "path": {
+            "type": "string",
+            "description": "Path relative to `/twins/<name>`, e.g. `/contacts` or `/contacts/:id`."
+          },
+          "entity": {
+            "type": "string",
+            "description": "Entity key stored in `custom_records.entity`."
+          },
+          "action": {
+            "type": "string",
+            "enum": ["list", "get", "create", "update", "delete"]
+          },
+          "operationId": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "idParam": {
+            "type": "string",
+            "default": "id"
+          }
+        }
+      }
+    },
+    "mcpTools": {
+      "type": "array",
+      "description": "MCP tools exposed on `POST /mcp` under `<name>_<operationId>`.",
+      "items": {
+        "type": "object",
+        "required": ["name", "entity", "action", "inputSchema"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Full MCP tool name `<twin>_<op>`."
+          },
+          "description": {
+            "type": "string"
+          },
+          "entity": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "enum": ["list", "get", "create", "update", "delete"]
+          },
+          "inputSchema": {
+            "type": "object"
+          }
+        }
+      }
+    }
+  }
+}

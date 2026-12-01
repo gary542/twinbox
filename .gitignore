@@ -1,0 +1,42 @@
+# Dependencies
+node_modules/
+web-studio/node_modules/
+
+# Build outputs
+dist/
+packages/*/dist/
+web-studio/dist/
+go/bin/
+go/internal/studio/dist/*
+!go/internal/studio/dist/.gitkeep
+
+# TwinBox runtime state & SQLite databases
+.twinbox/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Test artifacts & reports
+coverage/
+*.junit.xml
+test-results/
+
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# HyperFrames intermediate check/snapshot caches
+videos/*/.hyperframes/
+videos/*/.media/

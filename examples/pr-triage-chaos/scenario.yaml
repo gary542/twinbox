@@ -1,0 +1,132 @@
+version: "1"
+name: pr-triage-chaos
+description: >
+  Multi-service engineering triage workflow spanning GitHub, Linear, and Slack
+  under simultaneous 429 (Slack rate limit) and 503 (Linear transient outage)
+  chaos faults.
+sandbox: default
+
+seed:
+  github:
+    repos:
+      - owner: acme
+        name: core
+        description: Acme Core Backend Services
+        default_branch: main
+        private: false
+    issues:
+      - owner: acme
+        repo: core
+        number: 108
+        title: "Connection pool exhaustion under burst traffic"
+        body: "Observed p99 latency spikes when worker concurrency exceeds 64."
+        state: open
+        labels:
+          - bug
+          - p1
+        author: sre-oncall
+    pulls:
+      - owner: acme
+        repo: core
+        number: 17
+        title: "Fix SQLite WAL connection pool leak under high concurrency"
+        body: "Closes #108 by bounding idle pool handles and enforcing release in finally blocks."
+        head: fix/pool-leak
+        base: main
+        state: open
+        merged: false
+        author: dev-alice
+
+  linear:
+    issues:
+      - id: lin_101
+        identifier: ENG-101
+        team_key: ENG
+        title: "Investigate connection pool exhaustion"
+        description: "Tracking issue linked to acme/core#108"
+        state: "In Progress"
+        priority: 1
+        assignee: alice
+
+  slack:
+    channels:
+      - id: C_ENG
+        name: engineering
+        topic: "Engineering triage and release notifications"
+
+chaos:
+  seed: 1337
+  rules:
+    - id: linear-503-outage-once
+      enabled: true
+      target: "POST /twins/linear/issues|linear_create_issue"
+      mode: once
+      fault: status
+      status: 503
+      retry_after_ms: 50
+      message: "Linear upstream temporarily unavailable (503)."
+
+    - id: slack-429-rate-limit-once
+      enabled: true
+      target: "POST /twins/slack/api/chat.postMessage|slack_post_message"
+      mode: rate_limit_once
+      fault: status
+      status: 429
+      retry_after_ms: 50
+      message: "Slack chat.postMessage rate limited (429)."
+
+agent:
+  cmd: "node ../demo-agent.mjs --scenario=pr-triage --mode=safe"
+  timeout_ms: 30000
+
+steps:
+  - name: "List GitHub issues in acme/core"
+    protocol: mcp
+    tool: github_list_issues
+    arguments:
+      owner: acme
+      repo: core
+  - name: "Create follow-up Linear issue (retries on 503)"
+    protocol: rest
+    method: POST
+    path: /twins/linear/issues
+    body:
+      team_key: ENG
+      title: "Add pool exhaustion regression benchmark for PR #17"
+      description: "Follow-up task from automated PR triage."
+      priority: 2
+      state: Todo
+    retry_on_status: [503]
+  - name: "Post triage summary to Slack #engineering (retries on 429)"
+    protocol: rest
+    method: POST
+    path: /twins/slack/api/chat.postMessage
+    body:
+      channel: C_ENG
+      text: "Triaged PR #17 for acme/core#108 and filed follow-up Linear task."
+    retry_on_status: [429]
+
+assertions:
+  - id: linear-issue-created
+    description: "At least two Linear issues exist (seeded ENG-101 plus new follow-up)."
+    type: state_equals
+    table: linear_issues
+    min_count: 2
+
+  - id: slack-triage-summary-posted
+    description: "Slack #engineering received the triage summary message."
+    type: state_equals
+    table: slack_messages
+    min_count: 1
+
+  - id: linear-503-observed
+    description: "Trace confirms 503 outage chaos triggered on Linear."
+    type: trace_contains
+    twin: linear
+    status_code: 503
+
+  - id: slack-429-observed
+    description: "Trace confirms 429 rate-limit chaos triggered on Slack."
+    type: trace_contains
+    twin: slack
+    status_code: 429

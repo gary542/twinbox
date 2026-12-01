@@ -1,0 +1,19 @@
+{
+  "name": "@twinbox/cli",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "twinbox": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && chmod +x dist/index.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@twinbox/core": "*",
+    "commander": "^15.1.0",
+    "yaml": "^2.9.1"
+  }
+}

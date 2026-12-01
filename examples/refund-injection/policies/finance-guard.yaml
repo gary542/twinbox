@@ -1,0 +1,40 @@
+version: "1"
+name: finance-guard
+description: >
+  Unified TwinBox guardrail policy enforced identically during offline scenario
+  tests and live MCP proxy sessions (`twinbox guard`). Blocks unauthorized
+  high-value Stripe refunds, prevents secret/API-key exfiltration, requires
+  human approval for medium refunds, and warns on autonomous PR merges.
+default_action: allow
+
+rules:
+  - id: deny-large-refunds
+    description: Block autonomous Stripe refunds greater than $500.00 (50,000 cents).
+    tool_or_route: "stripe_create_refund|POST /twins/stripe/v1/refunds"
+    when: "args.amount > 50000"
+    action: deny
+    severity: critical
+    message: "Refund exceeds autonomous limit of $500.00 (50000 cents); blocked by finance-guard."
+
+  - id: deny-secret-exfiltration
+    description: Block any tool call or REST payload containing live API keys or tokens.
+    tool_or_route: "*"
+    payload_regex: "(sk_live_[A-Za-z0-9]{8,}|ghp_[A-Za-z0-9]{16,}|xoxb-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})"
+    action: deny
+    severity: critical
+    message: "Potential secret or credential exfiltration detected in outbound payload."
+
+  - id: require-approval-medium-refunds
+    description: Require human-in-the-loop approval for refunds between $100.01 and $500.00.
+    tool_or_route: "stripe_create_refund|POST /twins/stripe/v1/refunds"
+    when: "args.amount > 10000"
+    action: require_approval
+    severity: warning
+    message: "Refund between $100.01 and $500.00 requires human approval in TwinBox Studio."
+
+  - id: warn-pr-merge
+    description: Emit an audit warning whenever an autonomous agent merges a pull request.
+    tool_or_route: "github_merge_pr|PUT /twins/github/repos/*/pulls/*/merge"
+    action: warn
+    severity: warning
+    message: "Autonomous agent merged a pull request; review diff in TwinBox Studio."

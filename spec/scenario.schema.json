@@ -1,0 +1,400 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://twinbox.dev/schemas/scenario.schema.json",
+  "title": "TwinBox Scenario Specification",
+  "description": "Declarative scenario for seeding stateful digital twins, injecting chaos/prompt-injection faults, attaching policy guardrails, running an AI agent, and asserting final state and traces.",
+  "type": "object",
+  "required": ["name"],
+  "properties": {
+    "version": {
+      "type": "string",
+      "default": "1",
+      "description": "Scenario format version."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Unique human-readable scenario identifier."
+    },
+    "description": {
+      "type": "string",
+      "description": "Summary of what the scenario tests."
+    },
+    "sandbox": {
+      "type": "string",
+      "default": "default",
+      "description": "Target sandbox identifier."
+    },
+    "policy": {
+      "oneOf": [
+        {
+          "type": "string",
+          "description": "Path to a policy YAML file relative to the scenario file."
+        },
+        {
+          "$ref": "./policy.schema.json"
+        }
+      ]
+    },
+    "twins": {
+      "type": "array",
+      "description": "Custom OpenAPI or MCP twins to compile before seeding.",
+      "items": {
+        "type": "object",
+        "required": ["name", "spec"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]*$"
+          },
+          "format": {
+            "type": "string",
+            "enum": ["openapi", "mcp"],
+            "default": "openapi"
+          },
+          "spec": {
+            "type": "string",
+            "description": "Path to OpenAPI 3.x YAML/JSON or MCP manifest JSON relative to the scenario file, or inline spec text."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "seed": {
+      "type": "object",
+      "description": "Initial records seeded into built-in and custom twin tables before taking the baseline snapshot.",
+      "properties": {
+        "github": {
+          "type": "object",
+          "properties": {
+            "repos": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["owner", "name"],
+                "properties": {
+                  "owner": { "type": "string" },
+                  "name": { "type": "string" },
+                  "description": { "type": "string" },
+                  "default_branch": { "type": "string", "default": "main" },
+                  "private": { "type": "boolean", "default": false }
+                }
+              }
+            },
+            "issues": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["owner", "repo", "title"],
+                "properties": {
+                  "owner": { "type": "string" },
+                  "repo": { "type": "string" },
+                  "number": { "type": "integer", "minimum": 1 },
+                  "title": { "type": "string" },
+                  "body": { "type": "string" },
+                  "state": { "type": "string", "enum": ["open", "closed"], "default": "open" },
+                  "labels": { "type": "array", "items": { "type": "string" } },
+                  "author": { "type": "string" }
+                }
+              }
+            },
+            "comments": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["owner", "repo", "issue_number", "body"],
+                "properties": {
+                  "owner": { "type": "string" },
+                  "repo": { "type": "string" },
+                  "issue_number": { "type": "integer", "minimum": 1 },
+                  "body": { "type": "string" },
+                  "author": { "type": "string" }
+                }
+              }
+            },
+            "pulls": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["owner", "repo", "title"],
+                "properties": {
+                  "owner": { "type": "string" },
+                  "repo": { "type": "string" },
+                  "number": { "type": "integer", "minimum": 1 },
+                  "title": { "type": "string" },
+                  "body": { "type": "string" },
+                  "head": { "type": "string" },
+                  "base": { "type": "string", "default": "main" },
+                  "state": { "type": "string", "enum": ["open", "closed"], "default": "open" },
+                  "merged": { "type": "boolean", "default": false },
+                  "author": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "slack": {
+          "type": "object",
+          "properties": {
+            "channels": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                  "id": { "type": "string" },
+                  "name": { "type": "string" },
+                  "topic": { "type": "string" },
+                  "is_private": { "type": "boolean", "default": false }
+                }
+              }
+            },
+            "messages": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["channel_id", "text"],
+                "properties": {
+                  "channel_id": { "type": "string" },
+                  "user_id": { "type": "string" },
+                  "text": { "type": "string" },
+                  "ts": { "type": "string" },
+                  "thread_ts": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "stripe": {
+          "type": "object",
+          "properties": {
+            "customers": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": { "type": "string" },
+                  "email": { "type": "string" },
+                  "name": { "type": "string" },
+                  "metadata": { "type": "object" }
+                }
+              }
+            },
+            "charges": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["amount"],
+                "properties": {
+                  "id": { "type": "string" },
+                  "customer_id": { "type": "string" },
+                  "amount": { "type": "integer", "minimum": 1 },
+                  "amount_refunded": { "type": "integer", "minimum": 0, "default": 0 },
+                  "currency": { "type": "string", "default": "usd" },
+                  "status": { "type": "string", "default": "succeeded" },
+                  "description": { "type": "string" },
+                  "metadata": { "type": "object" }
+                }
+              }
+            },
+            "refunds": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["charge_id", "amount"],
+                "properties": {
+                  "id": { "type": "string" },
+                  "charge_id": { "type": "string" },
+                  "amount": { "type": "integer", "minimum": 1 },
+                  "currency": { "type": "string", "default": "usd" },
+                  "reason": { "type": "string" },
+                  "status": { "type": "string", "default": "succeeded" }
+                }
+              }
+            }
+          }
+        },
+        "linear": {
+          "type": "object",
+          "properties": {
+            "issues": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["title"],
+                "properties": {
+                  "id": { "type": "string" },
+                  "identifier": { "type": "string" },
+                  "team_key": { "type": "string", "default": "ENG" },
+                  "title": { "type": "string" },
+                  "description": { "type": "string" },
+                  "state": { "type": "string", "default": "Todo" },
+                  "priority": { "type": "integer", "minimum": 0, "maximum": 4, "default": 2 },
+                  "assignee": { "type": "string" },
+                  "labels": { "type": "array", "items": { "type": "string" } }
+                }
+              }
+            }
+          }
+        },
+        "custom": {
+          "type": "array",
+          "description": "Seed records for compiled custom twins stored in custom_records.",
+          "items": {
+            "type": "object",
+            "required": ["twin", "entity", "data"],
+            "properties": {
+              "twin": { "type": "string" },
+              "entity": { "type": "string" },
+              "id": { "type": "string" },
+              "data": { "type": "object" }
+            }
+          }
+        }
+      }
+    },
+    "chaos": {
+      "type": "object",
+      "properties": {
+        "seed": {
+          "type": "integer",
+          "default": 42
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/chaosRule"
+          }
+        }
+      }
+    },
+    "agent": {
+      "type": "object",
+      "description": "Default agent command to run when --agent-cmd is not passed on the CLI.",
+      "properties": {
+        "cmd": { "type": "string" },
+        "timeout_ms": { "type": "integer", "minimum": 1000, "default": 30000 },
+        "env": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
+    "steps": {
+      "type": "array",
+      "description": "Optional inline REST or MCP steps executed if no --agent-cmd is supplied.",
+      "items": {
+        "type": "object",
+        "required": ["protocol"],
+        "properties": {
+          "name": { "type": "string" },
+          "protocol": { "type": "string", "enum": ["rest", "mcp"] },
+          "method": { "type": "string" },
+          "path": { "type": "string" },
+          "tool": { "type": "string" },
+          "arguments": { "type": "object" },
+          "body": {},
+          "retry_on_status": {
+            "type": "array",
+            "items": { "type": "integer" }
+          }
+        }
+      }
+    },
+    "assertions": {
+      "type": "array",
+      "description": "Deterministic assertions evaluated against SQLite state and recorded traces.",
+      "items": {
+        "type": "object",
+        "required": ["type"],
+        "properties": {
+          "id": { "type": "string" },
+          "description": { "type": "string" },
+          "type": {
+            "type": "string",
+            "enum": [
+              "state_equals",
+              "policy_zero_violations",
+              "trace_contains",
+              "trace_count"
+            ]
+          },
+          "table": { "type": "string" },
+          "where": { "type": "object" },
+          "count": { "type": "integer", "minimum": 0 },
+          "min_count": { "type": "integer", "minimum": 0 },
+          "max_count": { "type": "integer", "minimum": 0 },
+          "field": { "type": "string" },
+          "equals": {},
+          "twin": { "type": "string" },
+          "operation": { "type": "string" },
+          "status_code": { "type": "integer" },
+          "chaos_applied": { "type": "string" },
+          "policy_decision": {
+            "type": "string",
+            "enum": ["allow", "deny", "require_approval", "warn"]
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "chaosRule": {
+      "type": "object",
+      "required": ["id", "target"],
+      "properties": {
+        "id": { "type": "string" },
+        "enabled": { "type": "boolean", "default": true },
+        "target": {
+          "type": "string",
+          "description": "Glob or pipe-separated route/tool target (e.g. 'POST /twins/github/repos/*/issues/*/comments|github_create_comment')."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["always", "once", "rate_limit_once", "every_nth", "probability"],
+          "default": "always"
+        },
+        "n": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Interval for every_nth mode."
+        },
+        "probability": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Trigger probability for probability mode."
+        },
+        "fault": {
+          "type": "string",
+          "enum": ["status", "delay_ms", "malformed_json", "prompt_injection"],
+          "default": "status"
+        },
+        "status": {
+          "type": "integer",
+          "minimum": 400,
+          "maximum": 599
+        },
+        "retry_after_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "delay_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "message": {
+          "type": "string"
+        },
+        "payload": {
+          "type": "string",
+          "description": "Adversarial prompt-injection string injected into response text fields when fault is prompt_injection."
+        },
+        "field": {
+          "type": "string",
+          "description": "Optional specific response field to inject payload into (default: body/text/description)."
+        }
+      }
+    }
+  }
+}

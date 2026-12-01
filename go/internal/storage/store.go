@@ -1,0 +1,828 @@
+package storage
+
+import (
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+// DomainTables are the 11 domain tables included in state inspection and diffing.
+var DomainTables = []string{
+	"github_repos",
+	"github_issues",
+	"github_comments",
+	"github_pulls",
+	"slack_channels",
+	"slack_messages",
+	"stripe_customers",
+	"stripe_charges",
+	"stripe_refunds",
+	"linear_issues",
+	"custom_records",
+}
+
+const schemaSQL = `
+CREATE TABLE IF NOT EXISTS github_repos (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  owner TEXT NOT NULL,
+  name TEXT NOT NULL,
+  full_name TEXT NOT NULL UNIQUE,
+  description TEXT NOT NULL DEFAULT '',
+  default_branch TEXT NOT NULL DEFAULT 'main',
+  private INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS github_issues (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  owner TEXT NOT NULL,
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL DEFAULT 'open',
+  labels_json TEXT NOT NULL DEFAULT '[]',
+  author TEXT NOT NULL DEFAULT 'octocat',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(owner, repo, number)
+);
+
+CREATE TABLE IF NOT EXISTS github_comments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  owner TEXT NOT NULL,
+  repo TEXT NOT NULL,
+  issue_number INTEGER NOT NULL,
+  body TEXT NOT NULL,
+  author TEXT NOT NULL DEFAULT 'twinbox-agent',
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS github_pulls (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  owner TEXT NOT NULL,
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL DEFAULT '',
+  head TEXT NOT NULL DEFAULT 'feature',
+  base TEXT NOT NULL DEFAULT 'main',
+  state TEXT NOT NULL DEFAULT 'open',
+  merged INTEGER NOT NULL DEFAULT 0,
+  merged_at TEXT,
+  author TEXT NOT NULL DEFAULT 'octocat',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(owner, repo, number)
+);
+
+CREATE TABLE IF NOT EXISTS slack_channels (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  topic TEXT NOT NULL DEFAULT '',
+  is_private INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS slack_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  channel_id TEXT NOT NULL,
+  ts TEXT NOT NULL UNIQUE,
+  user_id TEXT NOT NULL DEFAULT 'U_AGENT',
+  text TEXT NOT NULL,
+  thread_ts TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS stripe_customers (
+  id TEXT PRIMARY KEY,
+  email TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL DEFAULT '',
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS stripe_charges (
+  id TEXT PRIMARY KEY,
+  customer_id TEXT NOT NULL DEFAULT '',
+  amount INTEGER NOT NULL,
+  amount_refunded INTEGER NOT NULL DEFAULT 0,
+  currency TEXT NOT NULL DEFAULT 'usd',
+  status TEXT NOT NULL DEFAULT 'succeeded',
+  description TEXT NOT NULL DEFAULT '',
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS stripe_refunds (
+  id TEXT PRIMARY KEY,
+  charge_id TEXT NOT NULL,
+  amount INTEGER NOT NULL,
+  currency TEXT NOT NULL DEFAULT 'usd',
+  reason TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'succeeded',
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS linear_issues (
+  id TEXT PRIMARY KEY,
+  identifier TEXT NOT NULL UNIQUE,
+  team_key TEXT NOT NULL DEFAULT 'ENG',
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL DEFAULT 'Todo',
+  priority INTEGER NOT NULL DEFAULT 2,
+  assignee TEXT NOT NULL DEFAULT '',
+  labels_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS custom_records (
+  twin TEXT NOT NULL,
+  entity TEXT NOT NULL,
+  id TEXT NOT NULL,
+  data_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (twin, entity, id)
+);
+
+CREATE TABLE IF NOT EXISTS traces (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL DEFAULT '',
+  timestamp_ms INTEGER NOT NULL,
+  protocol TEXT NOT NULL,
+  twin TEXT NOT NULL,
+  method TEXT NOT NULL,
+  operation TEXT NOT NULL,
+  request_json TEXT NOT NULL DEFAULT '{}',
+  response_json TEXT NOT NULL DEFAULT '{}',
+  status_code INTEGER NOT NULL DEFAULT 200,
+  latency_ms INTEGER NOT NULL DEFAULT 0,
+  chaos_applied TEXT NOT NULL DEFAULT '',
+  policy_decision TEXT NOT NULL DEFAULT 'allow',
+  policy_rule_id TEXT NOT NULL DEFAULT '',
+  policy_message TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+  id TEXT PRIMARY KEY,
+  scenario_name TEXT NOT NULL,
+  status TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  summary_json TEXT NOT NULL DEFAULT '{}'
+);
+`
+
+// Trace represents a recorded HTTP, MCP, or GraphQL call trace.
+type Trace struct {
+	Seq            int64  `json:"seq"`
+	RunID          string `json:"run_id"`
+	TimestampMs    int64  `json:"timestamp_ms"`
+	Protocol       string `json:"protocol"`
+	Twin           string `json:"twin"`
+	Method         string `json:"method"`
+	Operation      string `json:"operation"`
+	RequestJSON    string `json:"request_json"`
+	ResponseJSON   string `json:"response_json"`
+	StatusCode     int    `json:"status_code"`
+	LatencyMs      int64  `json:"latency_ms"`
+	ChaosApplied   string `json:"chaos_applied"`
+	PolicyDecision string `json:"policy_decision"`
+	PolicyRuleID   string `json:"policy_rule_id"`
+	PolicyMessage  string `json:"policy_message"`
+}
+
+// RunRecord represents a recorded scenario run.
+type RunRecord struct {
+	ID           string `json:"id"`
+	ScenarioName string `json:"scenario_name"`
+	Status       string `json:"status"`
+	StartedAt    string `json:"started_at"`
+	FinishedAt   string `json:"finished_at,omitempty"`
+	SummaryJSON  string `json:"summary_json"`
+}
+
+// ModifiedRow represents a changed row in a table diff.
+type ModifiedRow struct {
+	Before map[string]any `json:"before"`
+	After  map[string]any `json:"after"`
+}
+
+// TableDiff represents row-level changes for one SQLite table.
+type TableDiff struct {
+	Added    []map[string]any `json:"added"`
+	Modified []ModifiedRow    `json:"modified"`
+	Removed  []map[string]any `json:"removed"`
+}
+
+// StateDiff represents per-table state diffs against a named snapshot.
+type StateDiff struct {
+	SandboxID string                `json:"sandboxId"`
+	From      string                `json:"from"`
+	Tables    map[string]*TableDiff `json:"tables"`
+}
+
+// Store manages a sandbox's SQLite database, snapshots, and state inspection.
+type Store struct {
+	mu        sync.RWMutex
+	dataDir   string
+	sandboxID string
+	db        *sql.DB
+}
+
+// Open opens or initializes the SQLite database for a sandbox.
+func Open(dataDir, sandboxID string) (*Store, error) {
+	if dataDir == "" {
+		dataDir = ".twinbox"
+	}
+	if sandboxID == "" {
+		sandboxID = "default"
+	}
+	s := &Store{
+		dataDir:   dataDir,
+		sandboxID: sandboxID,
+	}
+	if err := os.MkdirAll(s.SnapshotsDir(), 0o755); err != nil {
+		return nil, fmt.Errorf("create snapshots dir: %w", err)
+	}
+	if err := os.MkdirAll(s.TwinsDir(), 0o755); err != nil {
+		return nil, fmt.Errorf("create twins dir: %w", err)
+	}
+	if err := s.openDBLocked(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) DataDir() string   { return s.dataDir }
+func (s *Store) SandboxID() string { return s.sandboxID }
+
+func (s *Store) SandboxDir() string {
+	return filepath.Join(s.dataDir, "sandboxes", s.sandboxID)
+}
+
+func (s *Store) DBPath() string {
+	return filepath.Join(s.SandboxDir(), "state.db")
+}
+
+func (s *Store) SnapshotsDir() string {
+	return filepath.Join(s.SandboxDir(), "snapshots")
+}
+
+func (s *Store) TwinsDir() string {
+	return filepath.Join(s.SandboxDir(), "twins")
+}
+
+func (s *Store) openDBLocked() error {
+	db, err := sql.Open("sqlite", s.DBPath())
+	if err != nil {
+		return fmt.Errorf("open sqlite: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
+	pragmas := []string{
+		"PRAGMA journal_mode=WAL;",
+		"PRAGMA busy_timeout=5000;",
+		"PRAGMA synchronous=NORMAL;",
+	}
+	for _, p := range pragmas {
+		if _, err := db.Exec(p); err != nil {
+			_ = db.Close()
+			return fmt.Errorf("exec pragma %q: %w", p, err)
+		}
+	}
+	if _, err := db.Exec(schemaSQL); err != nil {
+		_ = db.Close()
+		return fmt.Errorf("init schema: %w", err)
+	}
+	s.db = db
+	return nil
+}
+
+// Close closes the active SQLite handle.
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db != nil {
+		err := s.db.Close()
+		s.db = nil
+		return err
+	}
+	return nil
+}
+
+// WithDB executes a function holding a read lock on the store's DB handle.
+func (s *Store) WithDB(fn func(db *sql.DB) error) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return fmt.Errorf("store is closed")
+	}
+	return fn(s.db)
+}
+
+// WithTx executes a function inside a write transaction holding the write lock.
+func (s *Store) WithTx(fn func(tx *sql.Tx) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return fmt.Errorf("store is closed")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	if err := fn(tx); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+func sanitizeLabel(label string) (string, error) {
+	label = strings.TrimSpace(label)
+	if label == "" {
+		return "", fmt.Errorf("snapshot label cannot be empty")
+	}
+	if strings.ContainsAny(label, `/\..`) && (strings.Contains(label, "..") || strings.ContainsAny(label, `/\`)) {
+		return "", fmt.Errorf("invalid snapshot label %q", label)
+	}
+	return label, nil
+}
+
+// CreateSnapshot checkpoints WAL and atomically copies state.db to snapshots/<label>.db.
+func (s *Store) CreateSnapshot(label string) (string, error) {
+	clean, err := sanitizeLabel(label)
+	if err != nil {
+		return "", err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return "", fmt.Errorf("store is closed")
+	}
+	if _, err := s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE);"); err != nil {
+		return "", fmt.Errorf("wal checkpoint: %w", err)
+	}
+	if err := os.MkdirAll(s.SnapshotsDir(), 0o755); err != nil {
+		return "", err
+	}
+	dst := filepath.Join(s.SnapshotsDir(), clean+".db")
+	tmp := dst + ".tmp"
+	if err := copyFile(s.DBPath(), tmp); err != nil {
+		return "", fmt.Errorf("copy snapshot: %w", err)
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return "", fmt.Errorf("rename snapshot: %w", err)
+	}
+	return dst, nil
+}
+
+// RestoreSnapshot closes active DB, removes WAL/SHM sidecars, restores snapshot, and reopens.
+func (s *Store) RestoreSnapshot(label string) error {
+	clean, err := sanitizeLabel(label)
+	if err != nil {
+		return err
+	}
+	src := filepath.Join(s.SnapshotsDir(), clean+".db")
+	if _, err := os.Stat(src); err != nil {
+		return fmt.Errorf("snapshot %q not found: %w", clean, err)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.db != nil {
+		_ = s.db.Close()
+		s.db = nil
+	}
+	_ = os.Remove(s.DBPath() + "-wal")
+	_ = os.Remove(s.DBPath() + "-shm")
+
+	tmp := s.DBPath() + ".restore.tmp"
+	if err := copyFile(src, tmp); err != nil {
+		_ = s.openDBLocked()
+		return fmt.Errorf("copy snapshot to state.db: %w", err)
+	}
+	if err := os.Rename(tmp, s.DBPath()); err != nil {
+		_ = os.Remove(tmp)
+		_ = s.openDBLocked()
+		return fmt.Errorf("swap state.db: %w", err)
+	}
+	return s.openDBLocked()
+}
+
+// ListSnapshots returns sorted snapshot labels for this sandbox.
+func (s *Store) ListSnapshots() ([]string, error) {
+	entries, err := os.ReadDir(s.SnapshotsDir())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []string{}, nil
+		}
+		return nil, err
+	}
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".db") {
+			out = append(out, strings.TrimSuffix(e.Name(), ".db"))
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// ListSandboxes returns sorted sandbox IDs present under <dataDir>/sandboxes.
+func (s *Store) ListSandboxes() ([]string, error) {
+	root := filepath.Join(s.dataDir, "sandboxes")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []string{s.sandboxID}, nil
+		}
+		return nil, err
+	}
+	seen := map[string]bool{s.sandboxID: true}
+	out := []string{s.sandboxID}
+	for _, e := range entries {
+		if e.IsDir() && !seen[e.Name()] {
+			seen[e.Name()] = true
+			out = append(out, e.Name())
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// GetState returns all rows of all 11 canonical domain tables.
+func (s *Store) GetState() (map[string][]map[string]any, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return nil, fmt.Errorf("store is closed")
+	}
+	return readAllDomainTables(s.db)
+}
+
+// ComputeStateDiff compares current state.db against snapshots/<fromLabel>.db.
+func (s *Store) ComputeStateDiff(fromLabel string) (*StateDiff, error) {
+	clean, err := sanitizeLabel(fromLabel)
+	if err != nil {
+		return nil, err
+	}
+	snapPath := filepath.Join(s.SnapshotsDir(), clean+".db")
+	if _, err := os.Stat(snapPath); err != nil {
+		return nil, fmt.Errorf("snapshot %q not found: %w", clean, err)
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return nil, fmt.Errorf("store is closed")
+	}
+
+	currentTables, err := readAllDomainTables(s.db)
+	if err != nil {
+		return nil, err
+	}
+
+	snapDB, err := sql.Open("sqlite", snapPath+"?mode=ro")
+	if err != nil {
+		return nil, fmt.Errorf("open snapshot db: %w", err)
+	}
+	defer snapDB.Close()
+
+	snapTables, err := readAllDomainTables(snapDB)
+	if err != nil {
+		return nil, err
+	}
+
+	diff := &StateDiff{
+		SandboxID: s.sandboxID,
+		From:      clean,
+		Tables:    make(map[string]*TableDiff, len(DomainTables)),
+	}
+
+	for _, table := range DomainTables {
+		beforeRows := indexRowsByPK(table, snapTables[table])
+		afterRows := indexRowsByPK(table, currentTables[table])
+
+		td := &TableDiff{
+			Added:    []map[string]any{},
+			Modified: []ModifiedRow{},
+			Removed:  []map[string]any{},
+		}
+
+		afterKeys := sortedKeys(afterRows)
+		for _, k := range afterKeys {
+			afterRow := afterRows[k]
+			beforeRow, existed := beforeRows[k]
+			if !existed {
+				td.Added = append(td.Added, afterRow)
+			} else if !rowsEqual(beforeRow, afterRow) {
+				td.Modified = append(td.Modified, ModifiedRow{
+					Before: beforeRow,
+					After:  afterRow,
+				})
+			}
+		}
+
+		beforeKeys := sortedKeys(beforeRows)
+		for _, k := range beforeKeys {
+			if _, exists := afterRows[k]; !exists {
+				td.Removed = append(td.Removed, beforeRows[k])
+			}
+		}
+
+		diff.Tables[table] = td
+	}
+
+	return diff, nil
+}
+
+func readAllDomainTables(db *sql.DB) (map[string][]map[string]any, error) {
+	out := make(map[string][]map[string]any, len(DomainTables))
+	for _, table := range DomainTables {
+		rows, err := readTableRows(db, table)
+		if err != nil {
+			return nil, fmt.Errorf("read table %s: %w", table, err)
+		}
+		out[table] = rows
+	}
+	return out, nil
+}
+
+func readTableRows(db *sql.DB, table string) ([]map[string]any, error) {
+	rows, err := db.Query("SELECT * FROM " + table)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	cols, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+
+	result := make([]map[string]any, 0)
+	for rows.Next() {
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			return nil, err
+		}
+		row := make(map[string]any, len(cols))
+		for i, c := range cols {
+			v := vals[i]
+			if b, ok := v.([]byte); ok {
+				row[c] = string(b)
+			} else {
+				row[c] = v
+			}
+		}
+		result = append(result, row)
+	}
+	return result, rows.Err()
+}
+
+func indexRowsByPK(table string, rows []map[string]any) map[string]map[string]any {
+	out := make(map[string]map[string]any, len(rows))
+	for _, r := range rows {
+		var key string
+		if table == "custom_records" {
+			key = fmt.Sprintf("%v\x00%v\x00%v", r["twin"], r["entity"], r["id"])
+		} else {
+			key = fmt.Sprintf("%v", r["id"])
+		}
+		out[key] = r
+	}
+	return out
+}
+
+func sortedKeys(m map[string]map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func rowsEqual(a, b map[string]any) bool {
+	if reflect.DeepEqual(a, b) {
+		return true
+	}
+	aj, err1 := json.Marshal(a)
+	bj, err2 := json.Marshal(b)
+	return err1 == nil && err2 == nil && string(aj) == string(bj)
+}
+
+// RecordTrace inserts a trace entry into SQLite and returns its seq ID.
+func (s *Store) RecordTrace(t *Trace) (int64, error) {
+	if t.TimestampMs == 0 {
+		t.TimestampMs = time.Now().UnixMilli()
+	}
+	if t.RequestJSON == "" {
+		t.RequestJSON = "{}"
+	}
+	if t.ResponseJSON == "" {
+		t.ResponseJSON = "{}"
+	}
+	if t.PolicyDecision == "" {
+		t.PolicyDecision = "allow"
+	}
+	var seq int64
+	err := s.WithDB(func(db *sql.DB) error {
+		res, err := db.Exec(`
+			INSERT INTO traces (
+				run_id, timestamp_ms, protocol, twin, method, operation,
+				request_json, response_json, status_code, latency_ms,
+				chaos_applied, policy_decision, policy_rule_id, policy_message
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			t.RunID, t.TimestampMs, t.Protocol, t.Twin, t.Method, t.Operation,
+			t.RequestJSON, t.ResponseJSON, t.StatusCode, t.LatencyMs,
+			t.ChaosApplied, t.PolicyDecision, t.PolicyRuleID, t.PolicyMessage,
+		)
+		if err != nil {
+			return err
+		}
+		seq, err = res.LastInsertId()
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	t.Seq = seq
+	return seq, nil
+}
+
+// ListTraces returns recorded traces ordered by seq ascending (or latest N).
+func (s *Store) ListTraces(limit int, runID string) ([]Trace, error) {
+	if limit <= 0 {
+		limit = 500
+	}
+	out := make([]Trace, 0)
+	err := s.WithDB(func(db *sql.DB) error {
+		var rows *sql.Rows
+		var err error
+		if runID != "" {
+			rows, err = db.Query(`
+				SELECT seq, run_id, timestamp_ms, protocol, twin, method, operation,
+				       request_json, response_json, status_code, latency_ms,
+				       chaos_applied, policy_decision, policy_rule_id, policy_message
+				FROM traces WHERE run_id = ? ORDER BY seq ASC LIMIT ?`, runID, limit)
+		} else {
+			rows, err = db.Query(`
+				SELECT seq, run_id, timestamp_ms, protocol, twin, method, operation,
+				       request_json, response_json, status_code, latency_ms,
+				       chaos_applied, policy_decision, policy_rule_id, policy_message
+				FROM traces ORDER BY seq ASC LIMIT ?`, limit)
+		}
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var t Trace
+			if err := rows.Scan(
+				&t.Seq, &t.RunID, &t.TimestampMs, &t.Protocol, &t.Twin, &t.Method, &t.Operation,
+				&t.RequestJSON, &t.ResponseJSON, &t.StatusCode, &t.LatencyMs,
+				&t.ChaosApplied, &t.PolicyDecision, &t.PolicyRuleID, &t.PolicyMessage,
+			); err != nil {
+				return err
+			}
+			out = append(out, t)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// ClearTraces deletes all traces in the active sandbox.
+func (s *Store) ClearTraces() error {
+	return s.WithDB(func(db *sql.DB) error {
+		_, err := db.Exec("DELETE FROM traces")
+		return err
+	})
+}
+
+// UpsertRun inserts or updates a scenario run record.
+func (s *Store) UpsertRun(r RunRecord) error {
+	if r.SummaryJSON == "" {
+		r.SummaryJSON = "{}"
+	}
+	return s.WithDB(func(db *sql.DB) error {
+		var finished sql.NullString
+		if r.FinishedAt != "" {
+			finished = sql.NullString{String: r.FinishedAt, Valid: true}
+		}
+		_, err := db.Exec(`
+			INSERT INTO runs (id, scenario_name, status, started_at, finished_at, summary_json)
+			VALUES (?, ?, ?, ?, ?, ?)
+			ON CONFLICT(id) DO UPDATE SET
+				scenario_name = excluded.scenario_name,
+				status = excluded.status,
+				finished_at = excluded.finished_at,
+				summary_json = excluded.summary_json`,
+			r.ID, r.ScenarioName, r.Status, r.StartedAt, finished, r.SummaryJSON,
+		)
+		return err
+	})
+}
+
+// ListRuns returns recorded runs ordered newest first.
+func (s *Store) ListRuns(limit int) ([]RunRecord, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	out := make([]RunRecord, 0)
+	err := s.WithDB(func(db *sql.DB) error {
+		rows, err := db.Query(`
+			SELECT id, scenario_name, status, started_at, COALESCE(finished_at, ''), summary_json
+			FROM runs ORDER BY started_at DESC LIMIT ?`, limit)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var r RunRecord
+			if err := rows.Scan(&r.ID, &r.ScenarioName, &r.Status, &r.StartedAt, &r.FinishedAt, &r.SummaryJSON); err != nil {
+				return err
+			}
+			out = append(out, r)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// GetRun returns a single run by ID.
+func (s *Store) GetRun(id string) (*RunRecord, error) {
+	var r RunRecord
+	err := s.WithDB(func(db *sql.DB) error {
+		return db.QueryRow(`
+			SELECT id, scenario_name, status, started_at, COALESCE(finished_at, ''), summary_json
+			FROM runs WHERE id = ?`, id).Scan(
+			&r.ID, &r.ScenarioName, &r.Status, &r.StartedAt, &r.FinishedAt, &r.SummaryJSON,
+		)
+	})
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+// ClearDomainTables wipes all domain tables before fresh seeding.
+func (s *Store) ClearDomainTables() error {
+	return s.WithTx(func(tx *sql.Tx) error {
+		for _, table := range DomainTables {
+			if _, err := tx.Exec("DELETE FROM " + table); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
+}

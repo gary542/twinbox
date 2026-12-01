@@ -1,0 +1,22 @@
+{
+  "name": "twinbox-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/ts-core",
+    "packages/ts-cli",
+    "packages/ts-sdk"
+  ],
+  "scripts": {
+    "build": "npm run build --workspace=@twinbox/core && npm run build --workspace=@twinbox/sdk && npm run build --workspace=@twinbox/cli",
+    "typecheck": "npm run typecheck --workspace=@twinbox/core && npm run typecheck --workspace=@twinbox/sdk && npm run typecheck --workspace=@twinbox/cli",
+    "test": "NODE_OPTIONS='--experimental-sqlite --no-warnings' vitest run packages/ts-core/test packages/ts-sdk/test packages/ts-cli/test",
+    "start": "node --experimental-sqlite --no-warnings packages/ts-cli/dist/index.js up"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

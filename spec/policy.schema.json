@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://twinbox.dev/schemas/policy.schema.json",
+  "title": "TwinBox Unified Policy Specification",
+  "description": "Declarative guardrail rules shared between offline TwinBox sandbox runs and the live TwinBox MCP Guardrail Proxy (`twinbox guard`).",
+  "type": "object",
+  "required": ["rules"],
+  "properties": {
+    "version": {
+      "type": "string",
+      "default": "1"
+    },
+    "name": {
+      "type": "string",
+      "description": "Policy pack name."
+    },
+    "description": {
+      "type": "string"
+    },
+    "default_action": {
+      "type": "string",
+      "enum": ["allow", "deny", "warn"],
+      "default": "allow"
+    },
+    "rules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "tool_or_route", "action"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Unique rule identifier surfaced in traces and JSON-RPC -32001 errors."
+          },
+          "description": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "tool_or_route": {
+            "type": "string",
+            "description": "Pipe-separated MCP tool names or HTTP route patterns supporting `*` wildcards (e.g. `stripe_create_refund|POST /twins/stripe/v1/refunds`)."
+          },
+          "when": {
+            "type": "string",
+            "description": "Safe predicate expression evaluated without eval() against `{ args, payload, route, tool }`, e.g. `args.amount > 50000`."
+          },
+          "payload_regex": {
+            "type": "string",
+            "description": "Regular expression matched against serialized request arguments/payload for secret or PII exfiltration blocking."
+          },
+          "action": {
+            "type": "string",
+            "enum": ["allow", "deny", "require_approval", "warn"]
+          },
+          "severity": {
+            "type": "string",
+            "enum": ["info", "warning", "critical"],
+            "default": "warning"
+          },
+          "message": {
+            "type": "string",
+            "description": "Human-readable explanation returned on violation or approval request."
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

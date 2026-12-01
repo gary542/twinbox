@@ -1,0 +1,663 @@
+openapi: 3.0.3
+info:
+  title: TwinBox Studio Control Plane API
+  version: 0.1.0
+  description: >
+    Canonical HTTP + SSE Control Plane API shared identically by the TwinBox
+    TypeScript/Node.js edition (`ts-node`) and Go Single Binary edition (`go-binary`).
+servers:
+  - url: http://localhost:4310
+    description: Local TwinBox server
+paths:
+  /api/v1/health:
+    get:
+      operationId: getHealth
+      summary: Server health and runtime edition metadata
+      responses:
+        "200":
+          description: Healthy server status
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, runtime, version, edition, sandboxId]
+                properties:
+                  ok:
+                    type: boolean
+                  runtime:
+                    type: string
+                    enum: [node, go]
+                  version:
+                    type: string
+                  edition:
+                    type: string
+                    enum: [ts-node, go-binary]
+                  sandboxId:
+                    type: string
+
+  /api/v1/sandboxes:
+    get:
+      operationId: listSandboxes
+      summary: List sandboxes and snapshots for the active sandbox
+      responses:
+        "200":
+          description: Active sandbox and snapshot list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [active, sandboxes, snapshots]
+                properties:
+                  active:
+                    type: string
+                  sandboxes:
+                    type: array
+                    items:
+                      type: string
+                  snapshots:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        label:
+                          type: string
+                        createdAt:
+                          type: string
+                        sizeBytes:
+                          type: integer
+
+  /api/v1/sandboxes/{id}/seed:
+    post:
+      operationId: seedSandbox
+      summary: Seed initial records into built-in and custom twins
+      parameters:
+        - $ref: "#/components/parameters/SandboxId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        "200":
+          description: Seed applied
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  seeded:
+                    type: object
+                    additionalProperties:
+                      type: integer
+
+  /api/v1/sandboxes/{id}/snapshot:
+    post:
+      operationId: createSnapshot
+      summary: Capture a WAL-checkpointed SQLite snapshot
+      parameters:
+        - $ref: "#/components/parameters/SandboxId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [label]
+              properties:
+                label:
+                  type: string
+      responses:
+        "200":
+          description: Snapshot created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  label:
+                    type: string
+                  durationMs:
+                    type: number
+
+  /api/v1/sandboxes/{id}/reset:
+    post:
+      operationId: resetSandbox
+      summary: Atomically restore sandbox state to a named snapshot
+      parameters:
+        - $ref: "#/components/parameters/SandboxId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [label]
+              properties:
+                label:
+                  type: string
+      responses:
+        "200":
+          description: Sandbox restored
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  label:
+                    type: string
+                  durationMs:
+                    type: number
+
+  /api/v1/sandboxes/{id}/state:
+    get:
+      operationId: getSandboxState
+      summary: Inspect all live SQLite domain tables for a sandbox
+      parameters:
+        - $ref: "#/components/parameters/SandboxId"
+      responses:
+        "200":
+          description: Full table dump
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [tables]
+                properties:
+                  sandboxId:
+                    type: string
+                  tables:
+                    type: object
+                    additionalProperties:
+                      type: array
+                      items:
+                        type: object
+
+  /api/v1/sandboxes/{id}/diff:
+    get:
+      operationId: getSandboxDiff
+      summary: Compute per-table added/modified/removed row diffs since a named snapshot
+      parameters:
+        - $ref: "#/components/parameters/SandboxId"
+        - name: from
+          in: query
+          required: true
+          schema:
+            type: string
+          description: Snapshot label to diff against
+      responses:
+        "200":
+          description: Per-table state diff
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [from, tables]
+                properties:
+                  sandboxId:
+                    type: string
+                  from:
+                    type: string
+                  tables:
+                    type: object
+                    additionalProperties:
+                      type: object
+                      required: [added, modified, removed]
+                      properties:
+                        added:
+                          type: array
+                          items:
+                            type: object
+                        modified:
+                          type: array
+                          items:
+                            type: object
+                            properties:
+                              before:
+                                type: object
+                              after:
+                                type: object
+                        removed:
+                          type: array
+                          items:
+                            type: object
+
+  /api/v1/twins:
+    get:
+      operationId: listTwins
+      summary: List built-in, compiled custom, and enterprise catalog twins
+      responses:
+        "200":
+          description: Twin catalog
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [builtin, compiled, enterpriseCatalog]
+                properties:
+                  builtin:
+                    type: array
+                    items:
+                      type: object
+                  compiled:
+                    type: array
+                    items:
+                      type: object
+                  enterpriseCatalog:
+                    type: array
+                    items:
+                      type: object
+
+  /api/v1/twins/compile:
+    post:
+      operationId: compileTwin
+      summary: Compile an OpenAPI 3.x or MCP manifest into a live stateful twin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, spec]
+              properties:
+                name:
+                  type: string
+                format:
+                  type: string
+                  enum: [openapi, mcp]
+                  default: openapi
+                spec:
+                  description: Raw YAML/JSON string or parsed OpenAPI/MCP object
+                  oneOf:
+                    - type: string
+                    - type: object
+      responses:
+        "200":
+          description: Twin compiled and mounted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  twin:
+                    type: object
+
+  /api/v1/chaos:
+    get:
+      operationId: getChaos
+      summary: Get active chaos and prompt-injection rules
+      responses:
+        "200":
+          description: Active chaos config
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChaosConfig"
+    put:
+      operationId: setChaos
+      summary: Replace active chaos and prompt-injection rules
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChaosConfig"
+      responses:
+        "200":
+          description: Chaos config updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChaosConfig"
+
+  /api/v1/policies:
+    get:
+      operationId: getPolicies
+      summary: Get active policy ruleset
+      responses:
+        "200":
+          description: Active policy document
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PolicyConfig"
+    put:
+      operationId: setPolicies
+      summary: Replace active policy ruleset (JSON or YAML string)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                yaml:
+                  type: string
+                rules:
+                  type: array
+                  items:
+                    type: object
+      responses:
+        "200":
+          description: Policy updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PolicyConfig"
+
+  /api/v1/policies/evaluate:
+    post:
+      operationId: evaluatePolicy
+      summary: Dry-run a tool or route call against the active policy ruleset
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [toolOrRoute]
+              properties:
+                toolOrRoute:
+                  type: string
+                args:
+                  type: object
+                payload:
+                  type: string
+      responses:
+        "200":
+          description: Policy evaluation decision
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [decision]
+                properties:
+                  decision:
+                    type: string
+                    enum: [allow, deny, require_approval, warn]
+                  ruleId:
+                    type: string
+                  severity:
+                    type: string
+                  message:
+                    type: string
+
+  /api/v1/approvals:
+    get:
+      operationId: listApprovals
+      summary: List pending and resolved human-in-the-loop approval requests
+      responses:
+        "200":
+          description: Approvals list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  approvals:
+                    type: array
+                    items:
+                      type: object
+
+  /api/v1/approvals/{id}/resolve:
+    post:
+      operationId: resolveApproval
+      summary: Approve or deny a pending MCP guardrail tool call
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision]
+              properties:
+                decision:
+                  type: string
+                  enum: [approve, deny]
+                reason:
+                  type: string
+      responses:
+        "200":
+          description: Approval resolved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  approval:
+                    type: object
+
+  /api/v1/traces:
+    get:
+      operationId: listTraces
+      summary: List recorded REST and MCP traces
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 200
+        - name: runId
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Trace list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  traces:
+                    type: array
+                    items:
+                      type: object
+    delete:
+      operationId: clearTraces
+      summary: Clear all recorded traces in the active sandbox
+      responses:
+        "200":
+          description: Traces cleared
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+
+  /api/v1/runs:
+    get:
+      operationId: listRuns
+      summary: List historical scenario runs
+      responses:
+        "200":
+          description: Runs list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  runs:
+                    type: array
+                    items:
+                      type: object
+
+  /api/v1/runs/execute:
+    post:
+      operationId: executeRun
+      summary: Trigger a scenario execution from the Studio API
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                scenarioPath:
+                  type: string
+                scenarioYaml:
+                  type: string
+                agentCmd:
+                  type: string
+      responses:
+        "200":
+          description: Run result summary
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  run:
+                    type: object
+
+  /api/v1/events:
+    get:
+      operationId: streamEvents
+      summary: Server-Sent Events (SSE) stream of live sandbox activity
+      responses:
+        "200":
+          description: text/event-stream with event types connected, trace, chaos, policy, snapshot, reset, approval, run
+          content:
+            text/event-stream:
+              schema:
+                type: string
+
+  /api/v1/cloud/status:
+    get:
+      operationId: getCloudStatus
+      summary: Get TwinBox Cloud authentication status, plan, and capabilities
+      responses:
+        "200":
+          description: Cloud status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  authenticated:
+                    type: boolean
+                  mode:
+                    type: string
+                    enum: [local, demo-preview, cloud]
+                  user:
+                    type: object
+                  cloudUrl:
+                    type: string
+
+  /api/v1/cloud/login:
+    post:
+      operationId: cloudLogin
+      summary: Authenticate with TwinBox Cloud or enable offline demo preview mode
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                demo:
+                  type: boolean
+                token:
+                  type: string
+                email:
+                  type: string
+      responses:
+        "200":
+          description: Authenticated session
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  authenticated:
+                    type: boolean
+                  session:
+                    type: object
+
+  /api/v1/cloud/share:
+    post:
+      operationId: cloudShare
+      summary: Create a shareable trace permalink (returns requiresLogin if unauthenticated)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                runId:
+                  type: string
+                title:
+                  type: string
+      responses:
+        "200":
+          description: Share permalink or login-required response
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  requiresLogin:
+                    type: boolean
+                  shareUrl:
+                    type: string
+                  shareId:
+                    type: string
+
+components:
+  parameters:
+    SandboxId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+      description: Sandbox identifier (default is `default`)
+  schemas:
+    ChaosConfig:
+      type: object
+      properties:
+        seed:
+          type: integer
+        rules:
+          type: array
+          items:
+            type: object
+    PolicyConfig:
+      type: object
+      properties:
+        version:
+          type: string
+        name:
+          type: string
+        yaml:
+          type: string
+        rules:
+          type: array
+          items:
+            type: object
