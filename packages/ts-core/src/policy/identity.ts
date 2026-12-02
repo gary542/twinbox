@@ -9,11 +9,11 @@ export interface AgentIdentityClaims {
   workflowId?: string;
   /** Optional explicit allowlist of delegator roles authorized to invoke this principal. */
   allowedDelegators?: string[];
-  /** Token issuer identifier (validated when expectedIssuer is configured). */
+  /** Token issuer identifier (required in production strict lifecycle). */
   iss?: string;
-  /** Token audience identifier (validated when expectedAudience is configured). */
+  /** Token audience identifier (required in production strict lifecycle). */
   aud?: string;
-  /** Unique token identifier used for revocation & replay tracking. */
+  /** Unique token identifier used for revocation & single-use replay tracking. */
   jti?: string;
   /** Unix epoch seconds when this identity token expires. */
   exp?: number;
@@ -24,16 +24,20 @@ export interface AgentIdentityClaims {
 export interface VerifyIdentityOptions {
   /** Reference epoch seconds (defaults to current time). */
   nowSec?: number;
-  /** When true (mandatory in production), rejects tokens missing finite short-lived exp/iat. */
+  /** When true (mandatory in production), requires typed iat, exp, jti, iss & aud without substituting iat. */
   requireExpiry?: boolean;
   /** Maximum allowed token lifetime (exp - iat) in seconds (default: 3600). */
   maxTtlSeconds?: number;
+  /** Maximum allowed future iat clock skew in seconds (default: 60). */
+  maxClockSkewSeconds?: number;
   /** Expected issuer claim (iss). */
   expectedIssuer?: string;
   /** Expected audience claim (aud). */
   expectedAudience?: string;
   /** Optional callback checking whether a token jti has been revoked. */
   isRevoked?: (jti: string) => boolean;
+  /** Optional single-use replay guard callback (returns false if jti was already consumed). */
+  tryConsumeJti?: (jti: string, expiresAtMs: number) => boolean;
 }
 
 export interface VerifyIdentityResult {
@@ -71,21 +75,25 @@ export function signAgentIdentityToken(
 }
 
 /**
- * Verifies an HMAC-SHA256 signed X-TwinBox-Identity-Token in constant time, enforcing
- * finite short-lived expiry, issuer/audience, revocation, and delegation authorization.
+ * Verifies an HMAC-SHA256 signed X-TwinBox-Identity-Token in constant time against a single secret
+ * or a rotated key-ring (`string[]`), enforcing strict typed iat/exp/jti/iss/aud, revocation & replay controls (TB-14).
  */
 export function verifyAgentIdentityToken(
   token: string | undefined | null,
-  secret: string,
+  secretOrRing: string | string[],
   nowOrOptions?: number | VerifyIdentityOptions,
 ): VerifyIdentityResult {
-  if (!secret || secret.length < 16) {
+  const ring = (Array.isArray(secretOrRing) ? secretOrRing : [secretOrRing])
+    .map((s) => (s ?? "").trim())
+    .filter((s) => s.length >= 16);
+  if (ring.length === 0) {
     return { valid: false, reason: "Identity verification secret is not configured or too short (<16 chars)" };
   }
   const opts: VerifyIdentityOptions =
     typeof nowOrOptions === "number" ? { nowSec: nowOrOptions } : nowOrOptions ?? {};
   const nowSec = opts.nowSec ?? Math.floor(Date.now() / 1000);
   const maxTtl = opts.maxTtlSeconds ?? 3600;
+  const maxSkew = opts.maxClockSkewSeconds ?? 60;
 
   const raw = (token ?? "").trim();
   const stripped = raw.toLowerCase().startsWith("bearer ") ? raw.slice(7).trim() : raw;
@@ -106,11 +114,17 @@ export function verifyAgentIdentityToken(
   } catch {
     return { valid: false, reason: "Invalid identity token signature encoding" };
   }
-  const expectedSig = hmacSign(secret, payloadB64);
-  if (
-    providedSig.length !== expectedSig.length ||
-    !crypto.timingSafeEqual(providedSig, expectedSig)
-  ) {
+
+  // Constant-time verification across the signing key ring (supports zero-downtime key rotation!)
+  let matchedKey = false;
+  for (const key of ring) {
+    const expectedSig = hmacSign(key, payloadB64);
+    if (providedSig.length === expectedSig.length && crypto.timingSafeEqual(providedSig, expectedSig)) {
+      matchedKey = true;
+      break;
+    }
+  }
+  if (!matchedKey) {
     return { valid: false, reason: "Agent identity token HMAC signature verification failed" };
   }
 
@@ -128,23 +142,32 @@ export function verifyAgentIdentityToken(
     return { valid: false, reason: "Agent identity token missing required agentRole" };
   }
 
-  // Clock-skew & issued-at validation
-  if (typeof claims.iat === "number" && Number.isFinite(claims.iat) && claims.iat > nowSec + 60) {
-    return { valid: false, reason: `Agent identity token iat (${claims.iat}) is in the future` };
+  // TB-14: Strict typed iat validation — NEVER substitute missing iat with current time!
+  const hasIat = typeof claims.iat === "number" && Number.isInteger(claims.iat) && claims.iat > 0;
+  if (opts.requireExpiry && !hasIat) {
+    return { valid: false, reason: "Agent identity token missing mandatory typed integer iat claim" };
+  }
+  if (claims.iat !== undefined && !hasIat) {
+    return { valid: false, reason: "Agent identity token has malformed iat claim" };
+  }
+  if (hasIat && (claims.iat as number) > nowSec + maxSkew) {
+    return { valid: false, reason: `Agent identity token iat (${claims.iat}) exceeds clock skew (+${maxSkew}s)` };
   }
 
-  // Expiry & short-lived TTL enforcement
-  const hasExp = typeof claims.exp === "number" && Number.isFinite(claims.exp) && claims.exp > 0;
+  // TB-14: Strict typed exp & short-lived TTL enforcement
+  const hasExp = typeof claims.exp === "number" && Number.isInteger(claims.exp) && claims.exp > 0;
   if (opts.requireExpiry && !hasExp) {
-    return { valid: false, reason: "Agent identity token missing mandatory finite exp claim" };
+    return { valid: false, reason: "Agent identity token missing mandatory typed integer exp claim" };
+  }
+  if (claims.exp !== undefined && !hasExp) {
+    return { valid: false, reason: "Agent identity token has malformed exp claim" };
   }
   if (hasExp) {
     if ((claims.exp as number) <= nowSec) {
       return { valid: false, reason: `Agent identity token expired at epoch ${claims.exp}` };
     }
-    if (opts.requireExpiry) {
-      const iat = typeof claims.iat === "number" && Number.isFinite(claims.iat) && claims.iat > 0 ? claims.iat : nowSec;
-      const ttl = (claims.exp as number) - iat;
+    if (opts.requireExpiry && hasIat) {
+      const ttl = (claims.exp as number) - (claims.iat as number);
       if (ttl <= 0 || ttl > maxTtl) {
         return {
           valid: false,
@@ -154,35 +177,37 @@ export function verifyAgentIdentityToken(
     }
   }
 
-  // Issuer & audience scoping
-  if (opts.expectedIssuer) {
-    if (!claims.iss || claims.iss !== opts.expectedIssuer) {
-      return {
-        valid: false,
-        reason: `Agent identity token issuer "${claims.iss ?? ""}" does not match expected "${opts.expectedIssuer}"`,
-      };
+  // TB-14: Mandatory iss & aud in production strict lifecycle + exact match when configured
+  if (opts.requireExpiry) {
+    if (typeof claims.iss !== "string" || !claims.iss.trim()) {
+      return { valid: false, reason: "Agent identity token missing mandatory iss claim" };
+    }
+    if (typeof claims.aud !== "string" || !claims.aud.trim()) {
+      return { valid: false, reason: "Agent identity token missing mandatory aud claim" };
+    }
+    if (typeof claims.jti !== "string" || !claims.jti.trim()) {
+      return { valid: false, reason: "Agent identity token missing mandatory jti claim" };
     }
   }
-  if (opts.expectedAudience) {
-    if (!claims.aud || claims.aud !== opts.expectedAudience) {
-      return {
-        valid: false,
-        reason: `Agent identity token audience "${claims.aud ?? ""}" does not match expected "${opts.expectedAudience}"`,
-      };
-    }
+  if (opts.expectedIssuer && claims.iss !== opts.expectedIssuer) {
+    return {
+      valid: false,
+      reason: `Agent identity token issuer "${claims.iss ?? ""}" does not match expected "${opts.expectedIssuer}"`,
+    };
+  }
+  if (opts.expectedAudience && claims.aud !== opts.expectedAudience) {
+    return {
+      valid: false,
+      reason: `Agent identity token audience "${claims.aud ?? ""}" does not match expected "${opts.expectedAudience}"`,
+    };
   }
 
   // Revocation check via jti
-  if (opts.isRevoked) {
-    if (opts.requireExpiry && (!claims.jti || !claims.jti.trim())) {
-      return { valid: false, reason: "Agent identity token missing required jti claim for revocation enforcement" };
-    }
-    if (claims.jti && opts.isRevoked(claims.jti)) {
-      return { valid: false, reason: `Agent identity token "${claims.jti}" has been revoked` };
-    }
+  if (opts.isRevoked && claims.jti && opts.isRevoked(claims.jti)) {
+    return { valid: false, reason: `Agent identity token "${claims.jti}" has been revoked` };
   }
 
-  // Enforce authorized delegation principals when delegatorRole is present and allowlist is set
+  // Delegation authorization check
   if (
     claims.delegatorRole &&
     Array.isArray(claims.allowedDelegators) &&
@@ -193,6 +218,17 @@ export function verifyAgentIdentityToken(
       valid: false,
       reason: `Unauthorized delegator role "${claims.delegatorRole}" for agent "${claims.agentId}"`,
     };
+  }
+
+  // TB-14: Single-use JTI replay protection across instances (executed last after all checks pass)
+  if (opts.tryConsumeJti) {
+    if (!claims.jti || !claims.jti.trim()) {
+      return { valid: false, reason: "Agent identity token missing jti required for replay protection" };
+    }
+    const expMs = hasExp ? (claims.exp as number) * 1000 : (nowSec + maxTtl) * 1000;
+    if (!opts.tryConsumeJti(claims.jti, expMs)) {
+      return { valid: false, reason: `Agent identity token "${claims.jti}" replay detected (already consumed)` };
+    }
   }
 
   return { valid: true, claims };

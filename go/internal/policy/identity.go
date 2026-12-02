@@ -30,14 +30,17 @@ type AgentIdentityClaims struct {
 	Iat               int64    `json:"iat,omitempty"`
 }
 
-// VerifyIdentityOptions configures lifecycle, issuer/audience, and revocation verification.
+// VerifyIdentityOptions configures lifecycle, key rotation, issuer/audience, revocation, and replay controls (TB-14).
 type VerifyIdentityOptions struct {
-	NowUnix          int64
-	RequireExpiry    bool
-	MaxTTLSeconds    int64
-	ExpectedIssuer   string
-	ExpectedAudience string
-	IsRevoked        func(jti string) bool
+	NowUnix             int64
+	RequireExpiry       bool
+	MaxTTLSeconds       int64
+	MaxClockSkewSeconds int64
+	ExpectedIssuer      string
+	ExpectedAudience    string
+	SecretRing          []string
+	IsRevoked           func(jti string) bool
+	TryConsumeJti       func(jti string, expiresAtMs int64) bool
 }
 
 // VerifyIdentityResult reports signed identity verification status.
@@ -84,11 +87,21 @@ func VerifyAgentIdentityToken(token, secret string, nowUnix ...int64) VerifyIden
 	return VerifyAgentIdentityTokenWithOptions(token, secret, VerifyIdentityOptions{NowUnix: now})
 }
 
-// VerifyAgentIdentityTokenWithOptions validates expiry, max TTL, issuer/audience, revocation, and delegation.
-func VerifyAgentIdentityTokenWithOptions(token, secret string, opts VerifyIdentityOptions) VerifyIdentityResult {
-	if len(secret) < 16 {
+// VerifyAgentIdentityTokenWithOptions validates strict typed iat/exp/jti/iss/aud, key-ring rotation, revocation & replay (TB-14).
+func VerifyAgentIdentityTokenWithOptions(token, primarySecret string, opts VerifyIdentityOptions) VerifyIdentityResult {
+	ring := make([]string, 0, len(opts.SecretRing)+1)
+	if s := strings.TrimSpace(primarySecret); len(s) >= 16 {
+		ring = append(ring, s)
+	}
+	for _, s := range opts.SecretRing {
+		if t := strings.TrimSpace(s); len(t) >= 16 {
+			ring = append(ring, t)
+		}
+	}
+	if len(ring) == 0 {
 		return VerifyIdentityResult{Valid: false, Reason: "Identity verification secret is not configured or too short (<16 chars)"}
 	}
+
 	raw := strings.TrimSpace(token)
 	if len(raw) > 7 && strings.EqualFold(raw[:7], "bearer ") {
 		raw = strings.TrimSpace(raw[7:])
@@ -108,8 +121,16 @@ func VerifyAgentIdentityTokenWithOptions(token, secret string, opts VerifyIdenti
 	if err != nil {
 		return VerifyIdentityResult{Valid: false, Reason: "Invalid identity token signature encoding"}
 	}
-	expectedSig := hmacSHA256(secret, payloadB64)
-	if !hmac.Equal(providedSig, expectedSig) {
+
+	matchedKey := false
+	for _, key := range ring {
+		expectedSig := hmacSHA256(key, payloadB64)
+		if hmac.Equal(providedSig, expectedSig) {
+			matchedKey = true
+			break
+		}
+	}
+	if !matchedKey {
 		return VerifyIdentityResult{Valid: false, Reason: "Agent identity token HMAC signature verification failed"}
 	}
 
@@ -136,29 +157,45 @@ func VerifyAgentIdentityTokenWithOptions(token, secret string, opts VerifyIdenti
 	if maxTTL <= 0 {
 		maxTTL = 3600
 	}
+	maxSkew := opts.MaxClockSkewSeconds
+	if maxSkew <= 0 {
+		maxSkew = 60
+	}
 
-	if claims.Iat > 0 && claims.Iat > now+60 {
-		return VerifyIdentityResult{Valid: false, Reason: fmt.Sprintf("Agent identity token iat (%d) is in the future", claims.Iat)}
+	// TB-14: Strict typed iat — NEVER substitute missing iat with current time!
+	if opts.RequireExpiry && claims.Iat <= 0 {
+		return VerifyIdentityResult{Valid: false, Reason: "Agent identity token missing mandatory typed integer iat claim"}
+	}
+	if claims.Iat > 0 && claims.Iat > now+maxSkew {
+		return VerifyIdentityResult{Valid: false, Reason: fmt.Sprintf("Agent identity token iat (%d) exceeds clock skew (+%ds)", claims.Iat, maxSkew)}
 	}
 	if opts.RequireExpiry && claims.Exp <= 0 {
-		return VerifyIdentityResult{Valid: false, Reason: "Agent identity token missing mandatory finite exp claim"}
+		return VerifyIdentityResult{Valid: false, Reason: "Agent identity token missing mandatory typed integer exp claim"}
 	}
 	if claims.Exp > 0 {
 		if claims.Exp <= now {
 			return VerifyIdentityResult{Valid: false, Reason: fmt.Sprintf("Agent identity token expired at epoch %d", claims.Exp)}
 		}
-		if opts.RequireExpiry {
-			iat := claims.Iat
-			if iat <= 0 {
-				iat = now
-			}
-			ttl := claims.Exp - iat
+		if opts.RequireExpiry && claims.Iat > 0 {
+			ttl := claims.Exp - claims.Iat
 			if ttl <= 0 || ttl > maxTTL {
 				return VerifyIdentityResult{Valid: false, Reason: fmt.Sprintf("Agent identity token lifetime (%ds) exceeds maximum allowed TTL (%ds)", ttl, maxTTL)}
 			}
 		}
 	}
 
+	// TB-14: Mandatory iss, aud, jti in strict lifecycle
+	if opts.RequireExpiry {
+		if strings.TrimSpace(claims.Iss) == "" {
+			return VerifyIdentityResult{Valid: false, Reason: "Agent identity token missing mandatory iss claim"}
+		}
+		if strings.TrimSpace(claims.Aud) == "" {
+			return VerifyIdentityResult{Valid: false, Reason: "Agent identity token missing mandatory aud claim"}
+		}
+		if strings.TrimSpace(claims.Jti) == "" {
+			return VerifyIdentityResult{Valid: false, Reason: "Agent identity token missing mandatory jti claim"}
+		}
+	}
 	if opts.ExpectedIssuer != "" && claims.Iss != opts.ExpectedIssuer {
 		return VerifyIdentityResult{Valid: false, Reason: fmt.Sprintf("Agent identity token issuer %q does not match expected %q", claims.Iss, opts.ExpectedIssuer)}
 	}
@@ -166,13 +203,8 @@ func VerifyAgentIdentityTokenWithOptions(token, secret string, opts VerifyIdenti
 		return VerifyIdentityResult{Valid: false, Reason: fmt.Sprintf("Agent identity token audience %q does not match expected %q", claims.Aud, opts.ExpectedAudience)}
 	}
 
-	if opts.IsRevoked != nil {
-		if opts.RequireExpiry && strings.TrimSpace(claims.Jti) == "" {
-			return VerifyIdentityResult{Valid: false, Reason: "Agent identity token missing required jti claim for revocation enforcement"}
-		}
-		if claims.Jti != "" && opts.IsRevoked(claims.Jti) {
-			return VerifyIdentityResult{Valid: false, Reason: fmt.Sprintf("Agent identity token %q has been revoked", claims.Jti)}
-		}
+	if opts.IsRevoked != nil && claims.Jti != "" && opts.IsRevoked(claims.Jti) {
+		return VerifyIdentityResult{Valid: false, Reason: fmt.Sprintf("Agent identity token %q has been revoked", claims.Jti)}
 	}
 
 	if claims.DelegatorRole != "" && len(claims.AllowedDelegators) > 0 {
@@ -188,6 +220,20 @@ func VerifyAgentIdentityTokenWithOptions(token, secret string, opts VerifyIdenti
 				Valid:  false,
 				Reason: fmt.Sprintf("Unauthorized delegator role %q for agent %q", claims.DelegatorRole, claims.AgentID),
 			}
+		}
+	}
+
+	// TB-14: Single-use JTI replay protection across instances
+	if opts.TryConsumeJti != nil {
+		if strings.TrimSpace(claims.Jti) == "" {
+			return VerifyIdentityResult{Valid: false, Reason: "Agent identity token missing jti required for replay protection"}
+		}
+		expMs := (now + maxTTL) * 1000
+		if claims.Exp > 0 {
+			expMs = claims.Exp * 1000
+		}
+		if !opts.TryConsumeJti(claims.Jti, expMs) {
+			return VerifyIdentityResult{Valid: false, Reason: fmt.Sprintf("Agent identity token %q replay detected (already consumed)", claims.Jti)}
 		}
 	}
 

@@ -291,6 +291,7 @@ export function createCliProgram(): Command {
     .description("Start the live MCP Policy Guardrail Proxy (HTTP or stdio)")
     .option("--policy <path>", "Path to policy.yaml file")
     .option("--profile <profile>", "Runtime policy profile: dev (default) or production (fail-closed)")
+    .option("--privacy-profile <profile>", "Privacy profile: standard (default) or strict (no raw traces, omit responses, require allowlist)")
     .requiredOption("--upstream <urlOrCmd>", "Upstream MCP HTTP URL or stdio command")
     .option("-p, --port <port>", "HTTP listen port for Streamable HTTP MCP proxy", "4320")
     .option("--host <host>", "HTTP bind host", "127.0.0.1")
@@ -298,20 +299,30 @@ export function createCliProgram(): Command {
     .option("-d, --data-dir <dir>", "Data directory for SQLite trace & durable budget logging", ".twinbox")
     .option("-s, --sandbox <id>", "Sandbox ID", "default")
     .option("--studio-url <url>", "Optional TwinBox Studio URL")
-    .option("--identity-secret <secret>", "HMAC-SHA256 secret (>= 16 chars) for verifying X-TwinBox-Identity-Token (mandatory in production)")
+    .option("--identity-secret <secret>", "HMAC-SHA256 secret (>= 16 chars) or comma-separated rotated key ring for verifying X-TwinBox-Identity-Token")
     .option("--require-signed-identity", "Reject unsigned/spoofed X-TwinBox-* headers (forced true in production)", false)
+    .option("--require-single-use-tokens", "Consume every token jti once in SQLite across instances to block bearer replay", false)
     .option("--identity-issuer <iss>", "Expected token issuer claim (iss)")
     .option("--identity-audience <aud>", "Expected token audience claim (aud)")
     .option("--identity-max-ttl <sec>", "Maximum allowed identity token TTL in seconds", "3600")
     .option("--admin-token <token>", "Operator/admin token protecting guard /api/v1/* endpoints in production")
+    .option("--checkpoint-secret <secret>", "HMAC secret signing SQLite retention checkpoints (defaults to primary identity secret)")
     .option("--allowed-upstream-hosts <csv>", "Comma-separated allowlist of permitted HTTP upstream hostnames (mandatory in production)")
     .option("--allowed-mcp-methods <csv>", "Comma-separated allowlist of permitted MCP methods in production")
     .option("--upstream-auth-header <header>", "Credential header injected only on the guard->upstream hop (Name: Value)")
+    .option(
+      "--stdio-env <KEY=VAL>",
+      "Repeatable explicit env var passed to stdio upstream child process (never inherits parent secrets)",
+      (val: string, prev: string[]) => [...prev, val],
+      [] as string[],
+    )
     .option("--offline", "Air-gapped mode: loopback/stdio upstreams only & zero outbound cloud/studio calls", false)
     .option("--scrub-traces", "Scrub primary SQLite traces and SSE events (enabled by default in production)")
+    .option("--no-scrub-traces", "Explicitly disable primary trace scrubbing (rejected in production & strict privacy)")
     .option("--record-shadow <path>", "Record scrubbed shadow traffic to a 0600 JSONL file (opt-in)")
     .option("--shadow-allow-fields <csv>", "Recursive dot-path allowlist of argument fields retained (e.g. channel,text,customer.tier)")
-    .option("--shadow-omit-responses", "Drop upstream response bodies from traces/shadow recordings", false)
+    .option("--shadow-omit-responses", "Drop upstream response bodies from traces/shadow recordings (default true in strict privacy)")
+    .option("--no-shadow-omit-responses", "Explicitly keep upstream response bodies (rejected in strict privacy)")
     .option("--shadow-retention-days <days>", "Retention window (days) for traces & shadow records", "7")
     .action(async (opts) => {
       const splitCsv = (raw?: string): string[] | undefined =>
@@ -321,9 +332,17 @@ export function createCliProgram(): Command {
               .map((s) => s.trim())
               .filter(Boolean)
           : undefined;
+      const stdioUpstreamEnv: Record<string, string> = {};
+      for (const pair of (opts.stdioEnv as string[]) ?? []) {
+        const eq = pair.indexOf("=");
+        if (eq > 0) {
+          stdioUpstreamEnv[pair.slice(0, eq).trim()] = pair.slice(eq + 1);
+        }
+      }
       const proxy = new McpGuardProxy({
         policyPath: opts.policy,
         profile: opts.profile === "production" || opts.profile === "dev" ? opts.profile : undefined,
+        privacyProfile: opts.privacyProfile === "strict" || opts.privacyProfile === "standard" ? opts.privacyProfile : undefined,
         upstream: opts.upstream,
         port: Number(opts.port),
         host: opts.host,
@@ -333,18 +352,21 @@ export function createCliProgram(): Command {
         studioUrl: opts.studioUrl,
         identitySecret: opts.identitySecret,
         requireSignedIdentity: Boolean(opts.requireSignedIdentity),
+        requireSingleUseTokens: Boolean(opts.requireSingleUseTokens),
         identityIssuer: opts.identityIssuer,
         identityAudience: opts.identityAudience,
         identityMaxTtlSeconds: opts.identityMaxTtl ? Number(opts.identityMaxTtl) : undefined,
         adminToken: opts.adminToken,
+        checkpointSecret: opts.checkpointSecret,
         allowedUpstreamHosts: splitCsv(opts.allowedUpstreamHosts),
         allowedMcpMethods: splitCsv(opts.allowedMcpMethods),
         upstreamAuthHeader: opts.upstreamAuthHeader,
+        stdioUpstreamEnv: Object.keys(stdioUpstreamEnv).length > 0 ? stdioUpstreamEnv : undefined,
         offline: Boolean(opts.offline),
         scrubTraces: opts.scrubTraces !== undefined ? Boolean(opts.scrubTraces) : undefined,
         recordShadowPath: opts.recordShadow ? path.resolve(opts.recordShadow) : undefined,
         shadowAllowFields: splitCsv(opts.shadowAllowFields),
-        shadowOmitResponses: Boolean(opts.shadowOmitResponses),
+        shadowOmitResponses: opts.shadowOmitResponses !== undefined ? Boolean(opts.shadowOmitResponses) : undefined,
         shadowRetentionDays: opts.shadowRetentionDays ? Number(opts.shadowRetentionDays) : undefined,
       });
 
@@ -795,11 +817,13 @@ export function createCliProgram(): Command {
     .command("audit-chain")
     .option("-d, --data-dir <dir>", "Data directory", ".twinbox")
     .option("-s, --sandbox <id>", "Sandbox ID", "default")
-    .description("Verify tamper-evident SHA-256 hash chain integrity of recorded SQLite traces")
+    .option("--checkpoint-secret <secret>", "HMAC secret verifying signed retention checkpoints (or TWINBOX_CHECKPOINT_SECRET)")
+    .description("Verify tamper-evident SHA-256 hash chain and retention checkpoint integrity of recorded SQLite traces")
     .action((opts) => {
       const store = new SqliteStore(opts.dataDir, opts.sandbox);
       try {
-        const res = store.verifyTraceChain();
+        const secret = opts.checkpointSecret ?? process.env.TWINBOX_CHECKPOINT_SECRET;
+        const res = store.verifyTraceChain(secret);
         console.log(JSON.stringify(res, null, 2));
         if (!res.valid) {
           process.exit(1);
@@ -966,11 +990,13 @@ export function createCliProgram(): Command {
     .option("-s, --sandbox <id>", "Sandbox ID", "default")
     .option("--shadow <path>", "Optional shadow JSONL file to purge expired records from")
     .option("--days <n>", "Trace retention window in days", "7")
-    .description("Remove expired shadow records and SQLite traces atomically")
+    .option("--checkpoint-secret <secret>", "HMAC secret signing the atomic retention checkpoint (or TWINBOX_CHECKPOINT_SECRET)")
+    .description("Remove expired shadow records and SQLite traces atomically with signed retention checkpoints")
     .action((opts) => {
       const store = new SqliteStore(opts.dataDir, opts.sandbox);
       try {
-        const traces = store.purgeExpiredTraces(Number(opts.days));
+        const secret = opts.checkpointSecret ?? process.env.TWINBOX_CHECKPOINT_SECRET;
+        const traces = store.purgeExpiredTraces(Number(opts.days), Date.now(), secret);
         const shadow = opts.shadow ? purgeExpiredShadowRecords(path.resolve(opts.shadow)) : undefined;
         console.log(JSON.stringify({ ok: true, traces, ...(shadow ? { shadow } : {}) }, null, 2));
       } finally {

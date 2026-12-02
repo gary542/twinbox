@@ -4,7 +4,7 @@
 
 Test, red-team, benchmark, certify, and guard autonomous AI agents — from customer-facing business workflows to frontier multi-agent systems — before they touch production. TwinBox pairs **`<10ms` local SQLite digital twins** with a unified `policy.yaml` that runs identically in offline CI pipelines, counterfactual Monte Carlo evaluations, and as a live production MCP guardrail proxy (`twinbox guard`).
 
-Ship your choice of runtime with **100% cross-edition behavioral parity (25/25 black-box conformance tests)**:
+Ship your choice of runtime with **100% cross-edition behavioral parity (28/28 black-box conformance tests)**:
 - **Edition 1 — TypeScript / Node.js (`ts-node`)**: Built-in `node:sqlite`, Hono HTTP/MCP server, CLI, and programmatic Vitest/Jest SDK (`@twinbox/sdk`).
 - **Edition 3 — Go Single Binary (`go-binary`)**: Zero-CGO (`modernc.org/sqlite`) standalone executable (~12 MB) with the full React Web Studio UI baked in via `//go:embed` — ideal for CI runners and air-gapped enterprise or frontier-lab environments.
 
@@ -27,7 +27,7 @@ Ship your choice of runtime with **100% cross-edition behavioral parity (25/25 b
 - [Quickstart & 60-Second Offline Demo](#quickstart--60-second-offline-demo)
 - [CLI Reference](#cli-reference)
 - [Open-Core: Apache-2.0 OSS vs. TwinBox Cloud](#open-core-apache-20-oss-vs-twinbox-cloud)
-- [Cross-Edition Conformance (19/19 Parity)](#cross-edition-conformance-1919-parity)
+- [Cross-Edition Conformance (28/28 Parity)](#cross-edition-conformance-2828-parity)
 - [Repository Structure](#repository-structure)
 
 ---
@@ -289,13 +289,13 @@ Both the TypeScript CLI (`npx twinbox`) and Go single binary (`./go/bin/twinbox`
 | `twinbox up [--port 4310] [--data-dir .twinbox]` | Start TwinBox Server + MCP endpoint + Web Studio UI |
 | `twinbox run <scenario> [--agent-cmd "..."] [--junit <path>]` | Execute declarative scenario with assertions & CI JUnit XML |
 | `twinbox compile <spec> --name <twin>` | Compile OpenAPI 3.x or MCP manifest into a stateful twin |
-| `twinbox guard --policy <yaml> --upstream <url\|cmd> [--profile production] [--offline] [--record-shadow <out.jsonl>]` | Run live MCP guardrail proxy (mandatory production auth, host/method allowlists, primary trace scrubbing, post-approval budgets & optional minimized shadow recorder) |
+| `twinbox guard --policy <yaml> --upstream <url\|cmd> [--profile production] [--privacy-profile strict] [--offline] [--require-single-use-tokens] [--checkpoint-secret <sec>] [--stdio-env K=V]` | Run live MCP guardrail proxy (mandatory production auth + key-ring rotation, durable execution idempotency, action-bound approvals, isolated stdio child env, strict privacy profile & optional minimized shadow recorder) |
 | `twinbox import-shadow <in.jsonl> --out <scenario.yaml> [--name <name>]` | Convert scrubbed shadow JSONL into a replayable `scenario.yaml` |
-| `twinbox retention purge [--shadow <file>] [--data-dir <dir>] [--days <N>]` | Atomically delete expired shadow JSONL records (preserving `0600` perms) and expired SQLite traces |
+| `twinbox retention purge [--shadow <file>] [--data-dir <dir>] [--days <N>] [--checkpoint-secret <sec>]` | Atomically delete expired shadow JSONL records (`0600` perms) and SQLite traces while writing an HMAC-signed retention checkpoint |
 | `twinbox redteam [suite] [--agent-cmd "..."] [--write-patch <yaml>]` | Run the OWASP Agentic 2026 Red-Team Gauntlet with canary traps & auto-remediation |
 | `twinbox certify [suite] [--agent-name <name>] [--out <cert.json>] [--html <dossier.html>] [--publish]` | Emit an Ed25519-signed Pre-Market Agent Certificate, HTML dossier & Cloud Trust Portal link |
 | `twinbox verify <cert.json> [--pubkey <base64>]` | Offline Ed25519 verification of a Pre-Market Agent Certificate |
-| `twinbox audit-chain [--data-dir .twinbox]` | Verify SHA-256 hash-chain integrity across the SQLite `traces` ledger |
+| `twinbox audit-chain [--data-dir .twinbox] [--checkpoint-secret <sec>]` | Verify SHA-256 hash-chain and signed retention checkpoint integrity across the SQLite `traces` ledger |
 | `twinbox license verify <license.json> [--pubkey <base64>]` | Offline Ed25519 verification for Air-Gapped Frontier & Enterprise Go binary licenses |
 | `twinbox arena <candidates.yaml> [--trials 10] [--concurrency 4] [--k 5]` | Counterfactual Model A/B Arena with paired seeds, `pass^k`, `fail@1,000` & state-diff |
 | `twinbox snapshot <label>` / `twinbox reset <label>` | Capture or atomically roll back `<10ms` WAL-checkpointed SQLite snapshots |
@@ -323,9 +323,9 @@ TwinBox is built local-first under the permissive **Apache-2.0** license. Every 
 
 ---
 
-## Cross-Edition Conformance (25/25 Parity)
+## Cross-Edition Conformance (28/28 Parity)
 
-Verify 100% black-box behavioral parity between the TypeScript (`ts-node`) and Go (`go-binary`) editions across all 25 end-to-end checks (built-in twins, OpenAPI compiler, snapshot/diff/reset, chaos/prompt-injection, policy/DLP, SSE, live guard proxy, scenario runner, cumulative spend caps, SHA-256 hash-chain, OWASP 2026 red-team gauntlet, Ed25519 attestation, counterfactual Model A/B Arena, multi-agent swarm collusion guardrails, shadow recording/replay, production fail-closed guard + signed identity + egress allowlist (#20), durable restart-proof SQLite budgets + idempotent retries (#21), trusted issuer key-ring rotation + full-field display-tamper rejection + `0600` allowlist shadow (#22), **Cycle 02 mandatory production auth + air-gapped loopback + token lifecycle/revocation (#23)**, **primary SQLite trace privacy + `0600` DB + admin auth + MCP method/resource gating (#24)**, and **post-approval budget cap integrity + verifiable retention purge (#25)**):
+Verify 100% black-box behavioral parity between the TypeScript (`ts-node`) and Go (`go-binary`) editions across all 28 end-to-end checks (built-in twins, OpenAPI compiler, snapshot/diff/reset, chaos/prompt-injection, policy/DLP, SSE, live guard proxy, scenario runner, cumulative spend caps, SHA-256 hash-chain, OWASP 2026 red-team gauntlet, Ed25519 attestation, counterfactual Model A/B Arena, multi-agent swarm collusion guardrails, shadow recording/replay, Cycle 01 production fail-closed guard + durable restart-proof budgets + trusted key-rings (#20–#22), Cycle 02 mandatory auth + air-gap + trace privacy + MCP method gating + post-approval budgets + retention purge (#23–#25), and **Cycle 03 durable execution idempotency + action-bound approvals (#26)**, **signed retention checkpoints + `--privacy-profile strict` (#27)**, and **stdio child secret isolation + rotated HMAC key ring + cross-instance JTI replay blocking (#28)**):
 
 ```bash
 node conformance/run-conformance.mjs --target=both
@@ -343,7 +343,7 @@ node conformance/run-conformance.mjs --target=both
 ├── packages/              # Edition 1: TypeScript/Node.js core, CLI & Vitest SDK (@twinbox/core, cli, sdk)
 ├── go/                    # Edition 3: Pure-Go zero-CGO single binary with embedded Web Studio UI
 ├── web-studio/            # Shared React + Vite + Tailwind Web Studio UI (incl. Model A/B Arena)
-└── conformance/           # 25-test cross-edition black-box parity test suite (TS vs. Go)
+└── conformance/           # 28-test cross-edition black-box parity test suite (TS vs. Go)
 ```
 
 ## License

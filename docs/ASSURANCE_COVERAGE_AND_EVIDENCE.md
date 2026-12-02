@@ -43,10 +43,14 @@ npm test
 # 2. Clean build & unit/hardening tests (Go zero-CGO single binary)
 cd go && CGO_ENABLED=0 go test -count=1 ./... && CGO_ENABLED=0 go build -o bin/twinbox ./cmd/twinbox && cd ..
 
-# 3. Cross-Edition Black-Box Parity Suite (25 checks across TS AND Go)
+# 3. Cross-Edition Black-Box Parity Suite (28 checks across TS AND Go)
 node conformance/run-conformance.mjs --target=both
 
-# 4. Dependency vulnerability audit (zero vulnerabilities across all package trees)
+# 4. Offline / Air-Gapped Sinkhole Verification (zero external egress)
+TWINBOX_OFFLINE=1 HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 NO_PROXY=127.0.0.1,localhost \
+  ./go/bin/twinbox run examples/refund-injection/scenario.yaml --agent-cmd "node examples/demo-agent.mjs --mode=safe"
+
+# 5. Dependency vulnerability audit (zero vulnerabilities across all package trees)
 npm audit && npm --prefix web-studio audit
 ```
 
@@ -62,10 +66,27 @@ npm audit && npm --prefix web-studio audit
 | **TB-06** | P2 | Production MCP method allowlist (`--allowed-mcp-methods`) + policy-gated `resources/*` & `prompts/*` | `security-hardening.test.ts` | `guard/hardening_test.go` | Check `#24` | **PASS (TS & Go)** |
 | **TB-07** | P2 | Recursive dot-path `--shadow-allow-fields` + verifiable atomic purge (`twinbox retention purge`, `0o600` preserved) | `security-hardening.test.ts` | `shadow/shadow_test.go` | Check `#22`, `#25` | **PASS (TS & Go)** |
 
+### Cycle 03 Security Hardening Verification Evidence (`TB-09` through `TB-14`)
+
+| Finding ID | Priority | Control Verified | TS Native Test | Go Native Test | Black-Box Conformance | Measured Result |
+|---|---|---|---|---|---|---|
+| **TB-09** | P1 | Durable `execution_registry` bound to `(principal, operation, canonicalPayloadDigest)`; cached replay (0 extra upstream calls), conflict `-32001`, uncertain hold & admin reconciliation (`POST /api/v1/executions/:key/reconcile`), upstream `Idempotency-Key` header | `security-hardening.test.ts` | `guard/hardening_test.go` | Check `#26` | **PASS (TS & Go)** |
+| **TB-10** | P1 | Atomic HMAC-signed `retention_checkpoints` created during partial & complete purges; `verifyTraceChain(secret)` / `audit-chain --checkpoint-secret` chains from checkpoint & detects signature/row tampering | `security-hardening.test.ts` | `guard/hardening_test.go` | Check `#27` | **PASS (TS & Go)** |
+| **TB-11** | P1 | Action-bound human approvals with structured `summary` (`amount`, `recipient`, `consequence`), 64-hex `requestDigest`, `principal`, `policySha256`, finite `expiresAt`, digest-mismatch `409`, mid-flight policy mutation block, and authenticated `approvedBy` | `security-hardening.test.ts` | `guard/hardening_test.go` | Check `#26` | **PASS (TS & Go)** |
+| **TB-12** | P1 | Least-privilege stdio child process environment allowlist (`PATH`, `HOME`, `TMPDIR`, `LANG`, `TZ`, `NODE_ENV` + explicit `--stdio-env`); zero leakage of parent canary, `TWINBOX_IDENTITY_SECRET`, or `TWINBOX_ADMIN_TOKEN` | `security-hardening.test.ts` | `guard/hardening_test.go` | Check `#28` | **PASS (TS & Go)** |
+| **TB-13** | P2 | `--privacy-profile strict` refuses startup without `--shadow-allow-fields` or with raw traces/persisted responses; `production` rejects `--no-scrub-traces`; responses omitted (`[OMITTED:DATA_MINIMIZATION]`) by default | `security-hardening.test.ts` | `guard/hardening_test.go` | Check `#27` | **PASS (TS & Go)** |
+| **TB-14** | P2 | Strict typed `iat`, `exp`, `jti`, `iss`, `aud` validation (no silent `iat` substitution), zero-downtime rotated HMAC key ring (`--identity-secret new,old`), and cross-instance SQLite single-use JTI replay blocking (`--require-single-use-tokens`) | `security-hardening.test.ts` | `guard/hardening_test.go` | Check `#28` | **PASS (TS & Go)** |
+
+> **Important Qualification Boundaries (Cycle 03):**
+> - **Execution Idempotency (`TB-09`):** TwinBox prevents duplicate proxy retries and forwards `Idempotency-Key` upstream, but **cannot guarantee mathematical "exactly-once" delivery for arbitrary non-idempotent upstreams** when a network timeout occurs after upstream commit and before response receipt; those calls are explicitly held in `uncertain` status pending operator reconciliation (`POST /api/v1/executions/:key/reconcile`).
+> - **Audit Checkpoint Anchoring (`TB-10`):** Local HMAC-signed `retention_checkpoints` preserve chain verifiability across retention purges inside SQLite, but an attacker with full root access to both the SQLite database and the checkpoint secret can rewrite local state; enterprise WORM assurance requires shipping checkpoint digests and ledger tips to an external append-only sink.
+> - **Network Isolation (`TB-02`):** Verified locally with `TWINBOX_OFFLINE=1` + unroutable sinkhole proxy (`127.0.0.1:9`); production deployments must still enforce OS/container-level egress denial (e.g., `docker run --network=none`, Kubernetes `NetworkPolicy`, or VPC security groups).
+
 **Latest Clean-Build Totals:**
-- TypeScript (`npm test`): **7/7 files, 23/23 tests PASSED** (`1.56s`)
+- TypeScript (`npm test`): **7/7 files, 28/28 tests PASSED** (`1.61s`)
 - Go (`CGO_ENABLED=0 go test -count=1 ./...`): **11/11 packages PASSED**
-- Cross-Edition Conformance (`--target=both`): **TS 25/25 PASS (`snapshot=1ms`, `reset=2ms`) & Go 25/25 PASS (`snapshot=6ms`, `reset=8ms`) — 100% MATCH**
+- Cross-Edition Conformance (`--target=both`): **TS 28/28 PASS (`snapshot=1ms`, `reset=2ms`) & Go 28/28 PASS (`snapshot=8ms`, `reset=5ms`) — 100% MATCH**
+- Offline Air-Gapped Sinkhole Run (`TWINBOX_OFFLINE=1` + sinkhole proxy): **PASSED (`refund-injection`, 127ms, 0 external egress)**
 - TwinBox Cloud Live Wrangler E2E (`node test/e2e-wrangler.mjs`): **5/5 unit + 12/12 live E2E PASS**
 
 ### Benchmark Methodology (`twinbox arena` & Snapshot Latency)

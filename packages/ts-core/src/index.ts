@@ -21,7 +21,7 @@ export {
   type VerifyIdentityOptions,
   type VerifyIdentityResult,
 } from "./policy/identity.js";
-export { ApprovalQueue } from "./approvals/approval-queue.js";
+export { ApprovalQueue, type ResolveApprovalOptions } from "./approvals/approval-queue.js";
 export {
   CloudAdapter,
   ENTERPRISE_TWIN_CATALOG,
@@ -38,7 +38,7 @@ export {
   type JsonRpcRequest,
   type JsonRpcResponse,
 } from "./mcp/mcp-handler.js";
-export { McpGuardProxy, type McpGuardProxyOptions } from "./guard/mcp-guard-proxy.js";
+export { McpGuardProxy, type McpGuardProxyOptions, type PrivacyProfile } from "./guard/mcp-guard-proxy.js";
 export {
   parseScenarioText,
   loadScenarioFile,

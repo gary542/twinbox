@@ -9,12 +9,12 @@ This guide documents how to deploy TwinBox cleanly in regulated, private-VPC, or
 | Setting | Development (`dev`) | Private / Air-Gapped (`production` + `--offline`) | Connected Enterprise (`production` + Cloud) |
 |---|---|---|---|
 | **Policy Default** | `allow` (local sandbox DX) | **`deny` (fail-closed; refuses startup on missing/malformed policy)** | **`deny` (fail-closed)** |
-| **Agent Identity (`TB-01`, `TB-05`)** | Optional plaintext `X-TwinBox-*` headers | **MANDATORY HMAC-SHA256 `X-TwinBox-Identity-Token` (`--identity-secret >= 16 chars`); requires finite short-lived `exp` (`--identity-max-ttl`, default `3600s`), optional `iss`/`aud`, and SQLite `jti` revocation** | Same mandatory signed lifecycle |
-| **Outbound Cloud / Egress (`TB-02`)** | Opt-in via `twinbox login` | **Air-gapped (`--offline` / `TWINBOX_OFFLINE=1`): loopback (`127.0.0.1`/`::1`/`localhost`) or stdio upstreams ONLY; HTTP 3xx redirects blocked; proxy env vars stripped from stdio child processes** | Mandatory `--allowed-upstream-hosts` + blocked 3xx redirects |
+| **Agent Identity (`TB-01`, `TB-05`, `TB-14`)** | Optional plaintext `X-TwinBox-*` headers | **MANDATORY HMAC-SHA256 `X-TwinBox-Identity-Token` with zero-downtime key-ring rotation (`--identity-secret new,old`); strict typed `iat`, `exp`, `jti`, `iss`, `aud` validation (no `iat` substitution), SQLite `jti` revocation, and cross-instance `--require-single-use-tokens` replay blocking** | Same mandatory signed lifecycle |
+| **Outbound Cloud / Egress & Child Isolation (`TB-02`, `TB-12`)** | Opt-in via `twinbox login` | **Air-gapped (`--offline` / `TWINBOX_OFFLINE=1`): loopback or stdio upstreams ONLY; HTTP 3xx redirects blocked; stdio child processes receive a minimal allowlist env (`PATH`, `HOME`, `TMPDIR`, `LANG`, `TZ`, `NODE_ENV` + explicit `--stdio-env`), NEVER inheriting parent secrets** | Mandatory `--allowed-upstream-hosts` + blocked 3xx redirects + isolated stdio env |
 | **MCP Protocol Surface (`TB-06`)** | All methods forwarded | **Explicit method allowlist (`--allowed-mcp-methods`, default `initialize,notifications/initialized,ping,tools/list,tools/call`); `resources/*` & `prompts/*` gated by `policy.yaml` (`mcp:<method>`)** | Same strict method & resource allowlist |
-| **Primary Trace & Admin Privacy (`TB-03`)** | Raw local traces | **Primary SQLite `traces`, SSE events & approval args scrubbed automatically before persistence; `state.db` `0o600`; `/api/v1/*` requires `--admin-token` or signed `admin`/`operator` role (`401` otherwise)** | Same scrubbed traces + operator auth |
-| **Financial Approval Integrity (`TB-04`)** | Basic approval queue | **Post-approval policy re-evaluation + atomic SQLite `BEGIN IMMEDIATE` budget reservation; principal+op+delta scoped idempotency keys; uncertain upstream errors held as `'uncertain'`** | Same post-approval budget integrity |
-| **Retention & Allowlists (`TB-07`)** | Optional shadow logging | **Recursive dot-path `--shadow-allow-fields` (e.g. `channel,customer.tier`), `--shadow-omit-responses`, `0o600` perms, startup sweep + `twinbox retention purge` / `POST /api/v1/retention/purge`** | Same recursive allowlist & purge |
+| **Strict Privacy & Primary Trace Protection (`TB-03`, `TB-13`)** | Raw local traces | **Primary SQLite `traces`, SSE events & approval args scrubbed (cannot disable in `production`/`strict`); `--privacy-profile strict` requires `--shadow-allow-fields` and drops response bodies (`[OMITTED:DATA_MINIMIZATION]`) by default; `state.db` `0o600`; `/api/v1/*` `401`-gated** | Same strict privacy + operator auth |
+| **Execution Idempotency & Action-Bound Approvals (`TB-04`, `TB-09`, `TB-11`)** | Basic approval queue | **Durable `execution_registry` bound to `(principal, op, canonicalPayloadDigest)` replays cached outcomes, blocks conflicting key reuse, holds `uncertain` drops until `POST /api/v1/executions/:key/reconcile`, and forwards `Idempotency-Key` upstream; approvals carry decision `summary`, 64-hex `requestDigest`, `policySha256`, finite `expiresAt`, and authenticated `approvedBy` + post-approval atomic budget reservation** | Same execution & approval integrity |
+| **Retention & Checkpointed Audit Integrity (`TB-07`, `TB-10`)** | Optional shadow logging | **Atomic HMAC-signed `retention_checkpoints` (`--checkpoint-secret`) preserve `twinbox audit-chain` verification across partial & complete trace purges; recursive dot-path `--shadow-allow-fields` + `0o600` atomic shadow purge** | Same checkpointed retention & purge |
 
 ---
 
@@ -22,14 +22,19 @@ This guide documents how to deploy TwinBox cleanly in regulated, private-VPC, or
 
 ```bash
 export TWINBOX_PROFILE=production
+export TWINBOX_PRIVACY_PROFILE=strict
 export TWINBOX_OFFLINE=1
-export TWINBOX_IDENTITY_SECRET="<32+ byte random secret from KMS/Vault>"
+# Comma-separated key ring supports zero-downtime HMAC signing key rotation (TB-14)
+export TWINBOX_IDENTITY_SECRET="<NEW_32B_SECRET>,<OLD_32B_SECRET>"
 export TWINBOX_ADMIN_TOKEN="<32+ byte operator secret from KMS/Vault>"
+export TWINBOX_CHECKPOINT_SECRET="<32+ byte HMAC key for audit retention checkpoints>"
 export TWINBOX_UPSTREAM_AUTH_HEADER="Authorization: Bearer <upstream-mcp-secret>"
 
 ./go/bin/twinbox guard \
   --profile production \
+  --privacy-profile strict \
   --offline \
+  --require-single-use-tokens \
   --policy /etc/twinbox/policy.yaml \
   --upstream http://127.0.0.1:4310/mcp \
   --allowed-upstream-hosts 127.0.0.1 \
@@ -38,17 +43,18 @@ export TWINBOX_UPSTREAM_AUTH_HEADER="Authorization: Bearer <upstream-mcp-secret>
   --identity-audience twinbox-guard \
   --identity-max-ttl 900 \
   --shadow-allow-fields owner,repo,channel,amount \
-  --shadow-omit-responses \
   --shadow-retention-days 7 \
   --data-dir /var/lib/twinbox \
   --port 4320
 ```
 
-### Migration Guidance (Upgrading from Pre-Cycle-02 `production` Configs)
-- **Mandatory flags in `--profile production`:** Startup now **fails closed** unless BOTH `--identity-secret` (`>= 16` chars, or `TWINBOX_IDENTITY_SECRET`) AND `--allowed-upstream-hosts` (for HTTP upstreams) are supplied.
-- **Short-lived tokens required:** Identity tokens presented in `production` must include a finite `exp` (`exp - iat <= --identity-max-ttl`) and `jti`.
-- **Admin endpoint authentication:** Set `--admin-token` (`TWINBOX_ADMIN_TOKEN`) or present a signed identity token with `agentRole: "admin" | "operator"` when querying `/api/v1/traces`, `/api/v1/approvals`, `/api/v1/tokens/revoke`, or `/api/v1/retention/purge`.
-- **Recursive `--shadow-allow-fields`:** Nested object fields now require explicit dot-paths (e.g. `customer.tier`) or a wildcard (`customer.*`); listing only a parent container name omits unlisted children.
+### Migration Guidance (Upgrading to Cycle 03 `production` / `strict` Configs)
+- **Mandatory typed token claims in `--profile production` (`TB-14`):** Identity tokens must now include typed positive integer `iat` (no silent substitution), `exp`, `jti`, `iss`, and `aud`. Pass `--require-single-use-tokens` to enforce cross-instance single-use JTI replay protection in SQLite, and pass comma-separated `--identity-secret newKey,oldKey` during key rotation windows.
+- **Strict privacy profile (`TB-13`):** Passing `--privacy-profile strict` refuses startup unless `--shadow-allow-fields` is explicitly configured, prohibits disabling trace scrubbing (`--no-scrub-traces` is rejected in both `production` and `strict`), and omits response bodies by default.
+- **Explicit stdio child environment (`TB-12`):** Stdio upstream child processes no longer inherit parent environment variables beyond minimal runtime keys (`PATH`, `HOME`, `TMPDIR`, `LANG`, `TZ`, `NODE_ENV`). Pass any upstream-required non-secret env vars explicitly via repeatable `--stdio-env KEY=VAL`.
+- **Signed audit retention checkpoints (`TB-10`):** Pass `--checkpoint-secret` (or `TWINBOX_CHECKPOINT_SECRET`) to `twinbox guard`, `twinbox retention purge`, and `twinbox audit-chain` so trace retention purges remain cryptographically verifiable. Anchor checkpoint digests externally (e.g., WORM storage or SIEM) for defense against root host compromise.
+- **Execution reconciliation (`TB-09`):** When an upstream transport failure occurs mid-flight with an `X-TwinBox-Idempotency-Key`, TwinBox holds the key in `uncertain` status rather than blindly retrying; once an operator verifies upstream state, reconcile via `POST /api/v1/executions/:key/reconcile` (`{"status":"failed"}` or `{"status":"completed","response":...}`).
+- **Action-bound approvals (`TB-11`):** Include `requestDigest` (and optionally `X-TwinBox-Approver` with `--admin-token`, or authenticate with a signed `admin`/`operator` identity token) when calling `POST /api/v1/approvals/:id/resolve` to guarantee the approved payload matches what was reviewed.
 
 ### Residual Risks & External Controls Required
 - **OS-Level Network Isolation:** Proxy controls alone cannot stop a compromised agent container from bypassing `twinbox guard` or spawning its own network connections; enforce kernel-level network namespaces / Kubernetes `NetworkPolicy` / VPC egress deny rules.

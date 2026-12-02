@@ -152,12 +152,42 @@ export interface TraceRow {
   workflow_id?: string;
 }
 
+export interface RetentionCheckpoint {
+  id: number;
+  purged_through_seq: number;
+  last_purged_hash: string;
+  next_seq: number;
+  purged_count: number;
+  created_at_ms: number;
+  sig_hmac: string;
+}
+
 export interface TraceChainVerification {
   valid: boolean;
   total: number;
   tipHash: string;
+  checkpoint?: RetentionCheckpoint;
   brokenAtSeq?: number;
   reason?: string;
+}
+
+export type ExecutionClaimAction = "execute" | "replay" | "conflict" | "in_flight" | "uncertain";
+
+export interface ExecutionClaimResult {
+  action: ExecutionClaimAction;
+  responseJson?: string;
+  reason?: string;
+}
+
+export interface ApprovalSummary {
+  action: string;
+  recipient?: string;
+  destination?: string;
+  amount?: number;
+  currency?: string;
+  consequence: string;
+  principal: string;
+  workflowId: string;
 }
 
 export interface RunRow {
@@ -399,6 +429,18 @@ export interface ApprovalRequest {
   route?: string;
   twin: string;
   args: Record<string, unknown>;
+  /** Action-specific human-readable decision summary without exposing raw secrets (TB-11). */
+  summary?: ApprovalSummary;
+  /** Canonical SHA-256 digest of { tool, args } binding approval to exact payload (TB-11). */
+  requestDigest?: string;
+  /** Authenticated principal (agentId) bound to this approval (TB-11). */
+  principal?: string;
+  /** SHA-256 of active policy.yaml at approval creation time (TB-11). */
+  policySha256?: string;
+  /** Finite expiry timestamp for this approval request (TB-11). */
+  expiresAt?: string;
+  /** Authenticated operator/approver who resolved this approval (TB-11). */
+  approvedBy?: string;
   ruleId: string;
   message: string;
   status: "pending" | "approved" | "denied" | "timeout";

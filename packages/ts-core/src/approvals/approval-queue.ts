@@ -1,10 +1,16 @@
 import crypto from "node:crypto";
 import type { EventBus } from "../events/event-bus.js";
-import type { ApprovalRequest } from "../types.js";
+import type { ApprovalRequest, ApprovalSummary } from "../types.js";
 
 interface PendingResolver {
   resolve: (approved: boolean) => void;
   timer: ReturnType<typeof setTimeout>;
+}
+
+export interface ResolveApprovalOptions {
+  approvedBy?: string;
+  expectedDigest?: string;
+  nowMs?: number;
 }
 
 export class ApprovalQueue {
@@ -29,11 +35,17 @@ export class ApprovalQueue {
     route?: string;
     twin: string;
     args: Record<string, unknown>;
+    summary?: ApprovalSummary;
+    requestDigest?: string;
+    principal?: string;
+    policySha256?: string;
     ruleId: string;
     message: string;
     timeoutMs?: number;
   }): { request: ApprovalRequest; decisionPromise: Promise<boolean> } {
     const id = `apr_${crypto.randomBytes(6).toString("hex")}`;
+    const timeoutMs = params.timeoutMs ?? 15_000;
+    const now = Date.now();
     const request: ApprovalRequest = {
       id,
       sandboxId: params.sandboxId,
@@ -41,15 +53,19 @@ export class ApprovalQueue {
       route: params.route,
       twin: params.twin,
       args: params.args,
+      summary: params.summary,
+      requestDigest: params.requestDigest,
+      principal: params.principal,
+      policySha256: params.policySha256,
+      expiresAt: new Date(now + timeoutMs).toISOString(),
       ruleId: params.ruleId,
       message: params.message,
       status: "pending",
-      createdAt: new Date().toISOString(),
+      createdAt: new Date(now).toISOString(),
     };
     this.approvals.set(id, request);
     this.events?.emit("approval", { action: "created", approval: request }, params.sandboxId);
 
-    const timeoutMs = params.timeoutMs ?? 15_000;
     const decisionPromise = new Promise<boolean>((resolve) => {
       const timer = setTimeout(() => {
         if (request.status === "pending") {
@@ -61,7 +77,6 @@ export class ApprovalQueue {
           resolve(false);
         }
       }, timeoutMs);
-      // Do not keep Node event loop alive solely for pending timeout
       timer.unref?.();
       this.pendingResolvers.set(id, { resolve, timer });
     });
@@ -73,24 +88,50 @@ export class ApprovalQueue {
     id: string,
     decision: "approve" | "deny",
     reason?: string,
+    opts?: ResolveApprovalOptions,
   ): ApprovalRequest | null {
     const req = this.approvals.get(id);
     if (!req) return null;
     if (req.status !== "pending") return req;
 
-    const approved = decision === "approve";
-    req.status = approved ? "approved" : "denied";
-    req.resolvedAt = new Date().toISOString();
-    req.reason = reason ?? (approved ? "Approved via TwinBox Studio" : "Denied via TwinBox Studio");
-
-    const waiter = this.pendingResolvers.get(id);
-    if (waiter) {
-      clearTimeout(waiter.timer);
-      this.pendingResolvers.delete(id);
-      waiter.resolve(approved);
+    const nowMs = opts?.nowMs ?? Date.now();
+    // TB-11: Reject expired approvals even if timer has not fired yet
+    if (decision === "approve" && req.expiresAt && Date.parse(req.expiresAt) <= nowMs) {
+      req.status = "timeout";
+      req.resolvedAt = new Date(nowMs).toISOString();
+      req.reason = "Approval expired before resolution";
+      const pending = this.pendingResolvers.get(id);
+      if (pending) {
+        clearTimeout(pending.timer);
+        this.pendingResolvers.delete(id);
+        pending.resolve(false);
+      }
+      return null;
     }
 
-    this.events?.emit("approval", { action: req.status, approval: req }, req.sandboxId);
+    // TB-11: Reject mismatched canonical request digest when operator pins expectedDigest
+    if (
+      decision === "approve" &&
+      opts?.expectedDigest &&
+      req.requestDigest &&
+      opts.expectedDigest !== req.requestDigest
+    ) {
+      return null;
+    }
+
+    req.status = decision === "approve" ? "approved" : "denied";
+    req.resolvedAt = new Date(nowMs).toISOString();
+    req.reason = reason;
+    req.approvedBy = opts?.approvedBy;
+
+    const pending = this.pendingResolvers.get(id);
+    if (pending) {
+      clearTimeout(pending.timer);
+      this.pendingResolvers.delete(id);
+      pending.resolve(decision === "approve");
+    }
+
+    this.events?.emit("approval", { action: "resolved", approval: req }, req.sandboxId);
     return req;
   }
 }

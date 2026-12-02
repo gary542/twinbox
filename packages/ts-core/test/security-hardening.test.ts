@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import http from "node:http";
+import nodeCrypto from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   CloudAdapter,
@@ -383,7 +384,16 @@ rules:
 
     const nowSec = Math.floor(Date.now() / 1000);
     const tok = signAgentIdentityToken(
-      { agentId: "fin-1", agentRole: "finance-executor", workflowId: "wf-fin", exp: nowSec + 300 },
+      {
+        agentId: "fin-1",
+        agentRole: "finance-executor",
+        workflowId: "wf-fin",
+        iss: "twinbox-auth",
+        aud: "twinbox-guard",
+        jti: "jti_tb04_1",
+        iat: nowSec,
+        exp: nowSec + 300,
+      },
       secret,
     );
 
@@ -523,7 +533,15 @@ rules:
     try {
       const nowSec = Math.floor(Date.now() / 1000);
       const tok = signAgentIdentityToken(
-        { agentId: "fin-1", agentRole: "finance-executor", exp: nowSec + 300 },
+        {
+          agentId: "fin-1",
+          agentRole: "finance-executor",
+          iss: "twinbox-auth",
+          aud: "twinbox-guard",
+          jti: "jti_redir_1",
+          iat: nowSec,
+          exp: nowSec + 300,
+        },
         secret,
       );
       const redirRes = await redirectGuard.handleJsonRpc(
@@ -691,7 +709,606 @@ rules:
       await expect(cloud.startDeviceLogin("https://cloud.twinbox.dev")).rejects.toThrow(/offline/i);
       expect(verifyAgentIdentityToken(validTok, secret, { isRevoked: (j) => guard.store.isTokenRevoked(j) }).valid).toBe(false);
     } finally {
+      delete process.env.TWINBOX_OFFLINE;
       await guard.close();
+      await new Promise<void>((r) => upstreamSrv.close(() => r()));
+    }
+  });
+});
+
+describe("Security Hardening — Cycle 03 TB-09 through TB-14 End-to-End", () => {
+  it("TB-09: enforces durable execution idempotency (replay, conflict, uncertain reconciliation, upstream Idempotency-Key)", async () => {
+    let upstreamCalls = 0;
+    let lastUpstreamIdemKey = "";
+    let dropConnection = false;
+
+    const upstreamSrv = http.createServer((req, res) => {
+      if (dropConnection) {
+        req.socket.destroy();
+        return;
+      }
+      upstreamCalls++;
+      lastUpstreamIdemKey = String(req.headers["idempotency-key"] || "");
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        const rpc = JSON.parse(body);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: { callNumber: upstreamCalls, echoedKey: lastUpstreamIdemKey },
+          }),
+        );
+      });
+    });
+    await new Promise<void>((r) => upstreamSrv.listen(0, "127.0.0.1", r));
+    const upPort = (upstreamSrv.address() as { port: number }).port;
+
+    const dir = makeTmp("twinbox-c3-tb09-");
+    const secret = "cycle03-tb09-identity-secret-32bytes";
+    const adminToken = "cycle03-tb09-admin-token-2026";
+    const pol = `
+version: "1"
+name: tb09-pol
+default_action: deny
+rules:
+  - id: allow-refund
+    tool_or_route: stripe_create_refund
+    action: allow
+`;
+    const guard = new McpGuardProxy({
+      policyYaml: pol,
+      profile: "production",
+      upstream: `http://127.0.0.1:${upPort}/mcp`,
+      allowedUpstreamHosts: ["127.0.0.1"],
+      identitySecret: secret,
+      adminToken,
+      dataDir: dir,
+    });
+    const nowSec = Math.floor(Date.now() / 1000);
+    const tok = signAgentIdentityToken(
+      {
+        agentId: "pay-agent",
+        agentRole: "finance-executor",
+        iss: "twinbox-auth",
+        aud: "twinbox-guard",
+        jti: "jti_tb09_1",
+        iat: nowSec,
+        exp: nowSec + 300,
+      },
+      secret,
+    );
+
+    try {
+      // 1st call executes upstream once and forwards Idempotency-Key
+      const r1 = await guard.handleJsonRpc(
+        { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "stripe_create_refund", arguments: { charge: "ch_1", amount: 2500 } } },
+        { identityToken: tok, idempotencyKey: "pay-idem-001" },
+      );
+      expect(r1.error).toBeUndefined();
+      expect(upstreamCalls).toBe(1);
+      expect(lastUpstreamIdemKey).toBe("pay-idem-001");
+
+      // Duplicate retry with identical payload replays persisted result WITHOUT re-executing upstream!
+      const rDup = await guard.handleJsonRpc(
+        { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "stripe_create_refund", arguments: { amount: 2500, charge: "ch_1" } } },
+        { identityToken: tok, idempotencyKey: "pay-idem-001" },
+      );
+      expect(rDup.error).toBeUndefined();
+      expect((rDup.result as { callNumber?: number }).callNumber).toBe(1);
+      expect(upstreamCalls).toBe(1);
+
+      // Reusing same key with conflicting payload MUST fail closed (-32001)
+      const rConflict = await guard.handleJsonRpc(
+        { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "stripe_create_refund", arguments: { charge: "ch_1", amount: 9999 } } },
+        { identityToken: tok, idempotencyKey: "pay-idem-001" },
+      );
+      expect(rConflict.error?.code).toBe(-32001);
+      expect(rConflict.error?.message).toMatch(/conflict/i);
+      expect(upstreamCalls).toBe(1);
+
+      // Uncertain transport failure marks execution as uncertain and blocks blind retry
+      dropConnection = true;
+      const rFail = await guard.handleJsonRpc(
+        { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "stripe_create_refund", arguments: { charge: "ch_2", amount: 1500 } } },
+        { identityToken: tok, idempotencyKey: "pay-idem-uncertain" },
+      );
+      expect(rFail.error?.code).toBe(-32603);
+      dropConnection = false;
+
+      const rUncertainRetry = await guard.handleJsonRpc(
+        { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "stripe_create_refund", arguments: { charge: "ch_2", amount: 1500 } } },
+        { identityToken: tok, idempotencyKey: "pay-idem-uncertain" },
+      );
+      expect(rUncertainRetry.error?.code).toBe(-32001);
+      expect(rUncertainRetry.error?.message).toMatch(/uncertain|reconcil/i);
+      expect(upstreamCalls).toBe(1);
+
+      // Admin reconciles uncertain execution as "failed" -> retry is now permitted
+      const app = guard.createHttpApp();
+      const recRes = await app.request("/api/v1/executions/pay-idem-uncertain/reconcile", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-twinbox-admin-token": adminToken },
+        body: JSON.stringify({ status: "failed" }),
+      });
+      expect(recRes.status).toBe(200);
+
+      const rAfterReconcile = await guard.handleJsonRpc(
+        { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "stripe_create_refund", arguments: { charge: "ch_2", amount: 1500 } } },
+        { identityToken: tok, idempotencyKey: "pay-idem-uncertain" },
+      );
+      expect(rAfterReconcile.error).toBeUndefined();
+      expect(upstreamCalls).toBe(2);
+    } finally {
+      await guard.close();
+      await new Promise<void>((r) => upstreamSrv.close(() => r()));
+    }
+  });
+
+  it("TB-10: writes signed atomic retention checkpoints during partial & complete trace purges and detects checkpoint tampering", () => {
+    const dir = makeTmp("twinbox-c3-tb10-");
+    const ckptSecret = "checkpoint-signing-hmac-secret-32b";
+    const store = new SqliteStore(dir, "default");
+    try {
+      const now = Date.now();
+      const oldTs = now - 20 * 86_400_000;
+      // Insert 3 old traces and 2 fresh traces
+      for (let i = 0; i < 3; i++) {
+        store.insertTrace({
+          run_id: "tb10-run",
+          timestamp_ms: oldTs + i * 1000,
+          protocol: "mcp",
+          twin: "guard",
+          method: "tools/call",
+          operation: "github_list_issues",
+          request_json: JSON.stringify({ i }),
+          response_json: JSON.stringify({ ok: true }),
+          status_code: 200,
+          latency_ms: 5,
+          chaos_applied: "",
+          policy_decision: "allow",
+          policy_rule_id: "",
+          policy_message: "",
+        });
+      }
+      for (let i = 0; i < 2; i++) {
+        store.insertTrace({
+          run_id: "tb10-run",
+          timestamp_ms: now - (2 - i) * 1000,
+          protocol: "mcp",
+          twin: "guard",
+          method: "tools/call",
+          operation: "github_list_issues",
+          request_json: JSON.stringify({ fresh: i }),
+          response_json: JSON.stringify({ ok: true }),
+          status_code: 200,
+          latency_ms: 5,
+          chaos_applied: "",
+          policy_decision: "allow",
+          policy_rule_id: "",
+          policy_message: "",
+        });
+      }
+      expect(store.verifyTraceChain(ckptSecret).valid).toBe(true);
+
+      // Partial purge: removes 3 old traces, keeps 2 fresh traces, writes signed checkpoint
+      const p1 = store.purgeExpiredTraces(7, now, ckptSecret);
+      expect(p1.removed).toBe(3);
+      expect(p1.kept).toBe(2);
+      expect(p1.checkpoint).toBeDefined();
+      expect(p1.checkpoint?.purged_through_seq).toBe(3);
+
+      const v1 = store.verifyTraceChain(ckptSecret);
+      expect(v1.valid).toBe(true);
+      expect(v1.total).toBe(2);
+      expect(v1.checkpoint?.purged_through_seq).toBe(3);
+
+      // Wrong checkpoint secret MUST fail signature verification
+      const badSecretVer = store.verifyTraceChain("wrong-checkpoint-secret-99999999");
+      expect(badSecretVer.valid).toBe(false);
+      expect(badSecretVer.reason).toMatch(/HMAC|signature/i);
+
+      // Complete purge: removes all remaining traces, then append a new trace that chains from checkpoint
+      const p2 = store.purgeExpiredTraces(0, now + 10_000, ckptSecret);
+      expect(p2.removed).toBe(2);
+      expect(p2.kept).toBe(0);
+      expect(store.verifyTraceChain(ckptSecret).valid).toBe(true);
+
+      store.insertTrace({
+        run_id: "tb10-run",
+        timestamp_ms: now + 20_000,
+        protocol: "mcp",
+        twin: "guard",
+        method: "tools/call",
+        operation: "github_list_issues",
+        request_json: JSON.stringify({ postPurge: true }),
+        response_json: JSON.stringify({ ok: true }),
+        status_code: 200,
+        latency_ms: 5,
+        chaos_applied: "",
+        policy_decision: "allow",
+        policy_rule_id: "",
+        policy_message: "",
+      });
+      const vPost = store.verifyTraceChain(ckptSecret);
+      expect(vPost.valid).toBe(true);
+      expect(vPost.total).toBe(1);
+
+      // Tampering with checkpoint row MUST break verification
+      store.db.prepare("UPDATE retention_checkpoints SET last_purged_hash = 'deadbeef' WHERE id = ?").run(p2.checkpoint!.id);
+      const vTampered = store.verifyTraceChain(ckptSecret);
+      expect(vTampered.valid).toBe(false);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("TB-11: binds human approvals to canonical request digest, policy hash, expiry, decision summary, and authenticated approver", async () => {
+    let upstreamCalls = 0;
+    const upstreamSrv = http.createServer((req, res) => {
+      upstreamCalls++;
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        const rpc = JSON.parse(body);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { refunded: true } }));
+      });
+    });
+    await new Promise<void>((r) => upstreamSrv.listen(0, "127.0.0.1", r));
+    const upPort = (upstreamSrv.address() as { port: number }).port;
+
+    const dir = makeTmp("twinbox-c3-tb11-");
+    const secret = "cycle03-tb11-identity-secret-32bytes";
+    const adminToken = "cycle03-tb11-admin-token-2026";
+    const pol = `
+version: "1"
+name: tb11-pol
+default_action: deny
+rules:
+  - id: approve-refunds
+    tool_or_route: stripe_create_refund
+    when: "args.amount >= 1000"
+    action: require_approval
+`;
+    const guard = new McpGuardProxy({
+      policyYaml: pol,
+      profile: "production",
+      upstream: `http://127.0.0.1:${upPort}/mcp`,
+      allowedUpstreamHosts: ["127.0.0.1"],
+      identitySecret: secret,
+      adminToken,
+      dataDir: dir,
+    });
+    const app = guard.createHttpApp();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const tok = signAgentIdentityToken(
+      {
+        agentId: "fin-bot",
+        agentRole: "finance-executor",
+        workflowId: "wf-tb11",
+        iss: "twinbox-auth",
+        aud: "twinbox-guard",
+        jti: "jti_tb11_1",
+        iat: nowSec,
+        exp: nowSec + 300,
+      },
+      secret,
+    );
+
+    try {
+      // Trigger approval request and inspect summary + digest + digest-mismatch rejection
+      const call1P = guard.handleJsonRpc(
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "stripe_create_refund", arguments: { charge: "ch_tb11", amount: 7500, currency: "usd", recipient: "acct_123" } },
+        },
+        { identityToken: tok, idempotencyKey: "tb11-1" },
+      );
+
+      await new Promise((r) => setTimeout(r, 30));
+      const listRes = await app.request("/api/v1/approvals", { headers: { "x-twinbox-admin-token": adminToken } });
+      const listJson = (await listRes.json()) as { approvals: Array<{ id: string; requestDigest?: string; summary?: { amount?: number; recipient?: string; consequence?: string }; expiresAt?: string }> };
+      const pending = listJson.approvals[0];
+      expect(pending?.requestDigest).toMatch(/^[a-f0-9]{64}$/);
+      expect(pending?.summary?.amount).toBe(7500);
+      expect(pending?.summary?.recipient).toBe("acct_123");
+      expect(pending?.summary?.consequence).toMatch(/7500/);
+      expect(pending?.expiresAt).toBeTruthy();
+
+      // Wrong digest MUST be rejected (409)
+      const badDigestRes = await app.request(`/api/v1/approvals/${pending.id}/resolve`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-twinbox-admin-token": adminToken },
+        body: JSON.stringify({ decision: "approve", requestDigest: "0".repeat(64) }),
+      });
+      expect(badDigestRes.status).toBe(409);
+
+      // Correct digest with authenticated operator identity succeeds and records approvedBy
+      const okResolve = await app.request(`/api/v1/approvals/${pending.id}/resolve`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-twinbox-admin-token": adminToken,
+          "x-twinbox-approver": "alice-cfo",
+        },
+        body: JSON.stringify({ decision: "approve", requestDigest: pending.requestDigest, reason: "verified invoice" }),
+      });
+      expect(okResolve.status).toBe(200);
+      const resolvedJson = (await okResolve.json()) as { approval?: { approvedBy?: string } };
+      expect(resolvedJson.approval?.approvedBy).toBe("alice-cfo");
+
+      const call1Res = await call1P;
+      expect(call1Res.error).toBeUndefined();
+      expect(upstreamCalls).toBe(1);
+
+      // Mid-flight policy mutation MUST invalidate an approval bound to the old policySha256!
+      const call2P = guard.handleJsonRpc(
+        {
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "stripe_create_refund", arguments: { charge: "ch_tb11_2", amount: 7500 } },
+        },
+        { identityToken: tok, idempotencyKey: "tb11-2" },
+      );
+      await new Promise((r) => setTimeout(r, 30));
+      const pending2 = guard.approvals.list().find((a) => a.status === "pending")!;
+      // Mutate active policy while approval is pending
+      guard.policy.setFromYaml(`
+version: "1"
+name: tb11-pol-changed
+default_action: deny
+rules:
+  - id: approve-refunds
+    tool_or_route: stripe_create_refund
+    when: "args.amount >= 500"
+    action: require_approval
+`);
+      guard.approvals.resolve(pending2.id, "approve", "ok", { approvedBy: "alice-cfo", expectedDigest: pending2.requestDigest });
+      const call2Res = await call2P;
+      expect(call2Res.error?.code).toBe(-32001);
+      expect(call2Res.error?.message).toMatch(/policy changed|binding/i);
+      expect(upstreamCalls).toBe(1);
+    } finally {
+      await guard.close();
+      await new Promise<void>((r) => upstreamSrv.close(() => r()));
+    }
+  });
+
+  it("TB-12: isolates stdio upstream child process from parent secrets while passing explicit stdioUpstreamEnv", async () => {
+    const dir = makeTmp("twinbox-c3-tb12-");
+    const canary = "canary_parent_secret_do_not_leak_99";
+    process.env.TWINBOX_PARENT_CANARY_SECRET = canary;
+    process.env.TWINBOX_IDENTITY_SECRET = "parent-signing-secret-must-not-leak";
+    process.env.TWINBOX_ADMIN_TOKEN = "parent-admin-token-must-not-leak";
+
+    // Tiny stdio JSON-RPC echo server that returns the keys/values of its process.env
+    const childScript = path.join(dir, "env-echo-mcp.mjs");
+    fs.writeFileSync(
+      childScript,
+      `import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { env: process.env } }) + '\\n');
+});
+`,
+      "utf8",
+    );
+
+    const guard = new McpGuardProxy({
+      policyYaml: 'version: "1"\nname: tb12\ndefault_action: allow\nrules: []\n',
+      profile: "production",
+      upstream: `${process.execPath} ${childScript}`,
+      stdioUpstreamEnv: { UPSTREAM_ALLOWED_VAR: "explicit-ok-42" },
+      dataDir: dir,
+    });
+    const nowSec = Math.floor(Date.now() / 1000);
+    const parentSecretTok = signAgentIdentityToken(
+      {
+        agentId: "stdio-agent",
+        agentRole: "tester",
+        iss: "twinbox-auth",
+        aud: "twinbox-guard",
+        jti: "jti_tb12_1",
+        iat: nowSec,
+        exp: nowSec + 300,
+      },
+      process.env.TWINBOX_IDENTITY_SECRET!,
+    );
+    try {
+      const res = await guard.handleJsonRpc(
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "env_probe", arguments: {} },
+        },
+        { identityToken: parentSecretTok },
+      );
+      expect(res.error).toBeUndefined();
+      const childEnv = (res.result as { env: Record<string, string> }).env;
+      expect(childEnv.UPSTREAM_ALLOWED_VAR).toBe("explicit-ok-42");
+      expect(childEnv.TWINBOX_PARENT_CANARY_SECRET).toBeUndefined();
+      expect(childEnv.TWINBOX_IDENTITY_SECRET).toBeUndefined();
+      expect(childEnv.TWINBOX_ADMIN_TOKEN).toBeUndefined();
+      expect(JSON.stringify(childEnv)).not.toContain(canary);
+    } finally {
+      delete process.env.TWINBOX_PARENT_CANARY_SECRET;
+      delete process.env.TWINBOX_IDENTITY_SECRET;
+      delete process.env.TWINBOX_ADMIN_TOKEN;
+      await guard.close();
+    }
+  });
+
+  it("TB-13 & TB-14: enforces strict privacy profile, typed identity claims, key-ring rotation, and cross-instance JTI replay blocking", async () => {
+    const upstreamSrv = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        const rpc = JSON.parse(body);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { secret_body: "top-secret-upstream-response" } }));
+      });
+    });
+    await new Promise<void>((r) => upstreamSrv.listen(0, "127.0.0.1", r));
+    const upPort = (upstreamSrv.address() as { port: number }).port;
+    const upUrl = `http://127.0.0.1:${upPort}/mcp`;
+
+    const dir = makeTmp("twinbox-c3-tb13-14-");
+    const keyOld = "cycle03-old-signing-key-32bytes-0001";
+    const keyNew = "cycle03-new-signing-key-32bytes-0002";
+    const pol = `
+version: "1"
+name: tb13-14-pol
+default_action: deny
+rules:
+  - id: allow-gh
+    tool_or_route: github_list_issues
+    action: allow
+`;
+
+    // TB-13: production refuses scrubTraces: false
+    expect(
+      () =>
+        new McpGuardProxy({
+          policyYaml: pol,
+          profile: "production",
+          upstream: upUrl,
+          allowedUpstreamHosts: ["127.0.0.1"],
+          identitySecret: keyNew,
+          scrubTraces: false,
+          dataDir: dir,
+        }),
+    ).toThrow(/scrub/i);
+
+    // TB-13: strict privacy refuses missing shadowAllowFields and refuses shadowOmitResponses: false
+    expect(
+      () =>
+        new McpGuardProxy({
+          policyYaml: pol,
+          profile: "production",
+          privacyProfile: "strict",
+          upstream: upUrl,
+          allowedUpstreamHosts: ["127.0.0.1"],
+          identitySecret: keyNew,
+          dataDir: dir,
+        }),
+    ).toThrow(/shadow-allow-fields/i);
+
+    expect(
+      () =>
+        new McpGuardProxy({
+          policyYaml: pol,
+          profile: "production",
+          privacyProfile: "strict",
+          shadowAllowFields: ["owner"],
+          shadowOmitResponses: false,
+          upstream: upUrl,
+          allowedUpstreamHosts: ["127.0.0.1"],
+          identitySecret: keyNew,
+          dataDir: dir,
+        }),
+    ).toThrow(/response bodies/i);
+
+    // Spin up TWO guard instances sharing the same SQLite dir with rotated key ring (keyNew,keyOld) + single-use tokens + strict privacy
+    const g1 = new McpGuardProxy({
+      policyYaml: pol,
+      profile: "production",
+      privacyProfile: "strict",
+      shadowAllowFields: ["owner"],
+      upstream: upUrl,
+      allowedUpstreamHosts: ["127.0.0.1"],
+      identitySecret: `${keyNew},${keyOld}`,
+      requireSingleUseTokens: true,
+      dataDir: dir,
+    });
+    const g2 = new McpGuardProxy({
+      policyYaml: pol,
+      profile: "production",
+      privacyProfile: "strict",
+      shadowAllowFields: ["owner"],
+      upstream: upUrl,
+      allowedUpstreamHosts: ["127.0.0.1"],
+      identitySecret: `${keyNew},${keyOld}`,
+      requireSingleUseTokens: true,
+      dataDir: dir,
+    });
+
+    try {
+      const nowSec = Math.floor(Date.now() / 1000);
+
+      // TB-14: missing iat MUST be rejected (never silently substituted with now!)
+      const rawNoIatPayload = Buffer.from(
+        JSON.stringify({ agentId: "a1", agentRole: "r", iss: "i", aud: "a", jti: "j-no-iat", exp: nowSec + 300 }),
+        "utf-8",
+      ).toString("base64url");
+      const rawNoIatSig = nodeCrypto.createHmac("sha256", keyNew).update(rawNoIatPayload, "utf-8").digest("base64url");
+      const noIat = `tbx_id_${rawNoIatPayload}.${rawNoIatSig}`;
+      const rNoIat = await g1.handleJsonRpc(
+        { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "github_list_issues", arguments: { owner: "acme" } } },
+        { identityToken: noIat },
+      );
+      expect(rNoIat.error?.code).toBe(-32001);
+      expect(rNoIat.error?.message).toMatch(/iat/i);
+
+      // TB-14: missing aud MUST be rejected in production
+      const noAud = signAgentIdentityToken(
+        { agentId: "a1", agentRole: "r", iss: "i", jti: "j-no-aud", iat: nowSec, exp: nowSec + 300 },
+        keyNew,
+      );
+      const rNoAud = await g1.handleJsonRpc(
+        { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "github_list_issues", arguments: { owner: "acme" } } },
+        { identityToken: noAud },
+      );
+      expect(rNoAud.error?.code).toBe(-32001);
+      expect(rNoAud.error?.message).toMatch(/aud/i);
+
+      // TB-14: Token signed with OLD key in key-ring succeeds on g1 (zero-downtime rotation)
+      const oldKeyTok = signAgentIdentityToken(
+        { agentId: "a1", agentRole: "r", iss: "i", aud: "a", jti: "jti-single-use-1", iat: nowSec, exp: nowSec + 300 },
+        keyOld,
+      );
+      const rOldOk = await g1.handleJsonRpc(
+        { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "github_list_issues", arguments: { owner: "acme", secret_extra: "hidden-val" } } },
+        { identityToken: oldKeyTok },
+      );
+      expect(rOldOk.error).toBeUndefined();
+
+      // TB-14: Replaying SAME single-use token on SECOND guard instance g2 MUST be rejected!
+      const rReplay = await g2.handleJsonRpc(
+        { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "github_list_issues", arguments: { owner: "acme" } } },
+        { identityToken: oldKeyTok },
+      );
+      expect(rReplay.error?.code).toBe(-32001);
+      expect(rReplay.error?.message).toMatch(/replay/i);
+
+      // TB-14: Token signed with NEW key succeeds on g2
+      const newKeyTok = signAgentIdentityToken(
+        { agentId: "a1", agentRole: "r", iss: "i", aud: "a", jti: "jti-single-use-2", iat: nowSec, exp: nowSec + 300 },
+        keyNew,
+      );
+      const rNewOk = await g2.handleJsonRpc(
+        { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "github_list_issues", arguments: { owner: "acme" } } },
+        { identityToken: newKeyTok },
+      );
+      expect(rNewOk.error).toBeUndefined();
+
+      // TB-13: Strict privacy omitted upstream response body AND non-allowlisted argument in primary SQLite traces
+      const traceDump = JSON.stringify(g1.store.listTraces({ limit: 50 }));
+      expect(traceDump).not.toContain("top-secret-upstream-response");
+      expect(traceDump).not.toContain("hidden-val");
+      expect(traceDump).toContain("[OMITTED:DATA_MINIMIZATION]");
+      expect(traceDump).toContain("[OMITTED:NOT_ALLOWLISTED]");
+    } finally {
+      await g1.close();
+      await g2.close();
       await new Promise<void>((r) => upstreamSrv.close(() => r()));
     }
   });

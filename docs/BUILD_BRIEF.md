@@ -379,44 +379,45 @@ flowchart LR
     Scenario --> Replay["twinbox run (Offline CI Regression PASS)"]
 ```
 
-### 2.14 Enterprise Security Hardening — Cycle 01 (Gates A/B/C) & Cycle 02 (`TB-01`–`TB-07`)
+### 2.14 Enterprise Security Hardening — Cycle 01 (Gates A/B/C), Cycle 02 (`TB-01`–`TB-07`) & Cycle 03 (`TB-09`–`TB-14`)
 
 Implemented identically across both TypeScript and Go editions to make production safeguards mandatory and protect private data end-to-end:
-- **Mandatory Production Auth & Token Lifecycle (`TB-01`, `TB-05`):** `--profile production` forces signed identity authentication and refuses startup without `--identity-secret` (`>= 16` chars). Enforces finite short-lived `exp` (`--identity-max-ttl`, default `3600s`), `iss`/`aud` scoping, and durable SQLite `jti` revocation (`revoked_tokens`, `POST /api/v1/tokens/revoke`).
-- **Network Containment (`TB-02`):** `--profile production` mandates `--allowed-upstream-hosts` for HTTP upstreams; `--offline` (air-gapped) restricts HTTP upstreams strictly to loopback (`127.0.0.1`/`::1`/`localhost`) and strips proxy env vars from stdio child processes; HTTP 3xx redirects are blocked (`redirect: "manual"` / Go `CheckRedirect`).
-- **Primary Trace Privacy & Admin Auth (`TB-03`):** Production guard scrubs primary SQLite `traces`, SSE `EventBus` events, and approval queue arguments BEFORE persistence; enforces `0o600` on `state.db` (`0o700` dirs); protects `/api/v1/*` operator endpoints (`401` unless valid `--admin-token` or signed `admin`/`operator` role).
-- **Financial Approval Integrity (`TB-04`):** Approval-required calls re-evaluate current policy (`approved: true`) and atomically reserve SQLite `BEGIN IMMEDIATE` budgets AFTER approval and BEFORE forwarding upstream; idempotency keys are canonically scoped to `sha256(agentId|operation|delta|rawKey)`; uncertain transport failures mark reservations `'uncertain'` so caps remain held.
+- **Mandatory Production Auth, Key Rotation & Replay Protection (`TB-01`, `TB-05`, `TB-14`):** `--profile production` forces signed identity authentication and refuses startup without `--identity-secret` (`>= 16` chars, supporting comma-separated rotated key rings `new,old`). Enforces typed positive integer `iat` (never substituted with `now`), `exp`, `jti`, `iss`, and `aud`, finite short-lived TTL (`--identity-max-ttl`, default `3600s`), durable SQLite `jti` revocation (`revoked_tokens`, `POST /api/v1/tokens/revoke`), and cross-instance single-use JTI replay protection (`consumed_token_jtis`, `--require-single-use-tokens`).
+- **Network Containment & Stdio Child Secret Isolation (`TB-02`, `TB-12`):** `--profile production` mandates `--allowed-upstream-hosts` for HTTP upstreams; `--offline` (air-gapped) restricts HTTP upstreams strictly to loopback (`127.0.0.1`/`::1`/`localhost`); HTTP 3xx redirects are blocked (`redirect: "manual"` / Go `CheckRedirect`); stdio upstream child processes receive a minimal allowlist env (`PATH`, `HOME`, `TMPDIR`, `LANG`, `TZ`, `NODE_ENV` + explicit `--stdio-env`), never inheriting parent secrets (`TWINBOX_IDENTITY_*`, `TWINBOX_ADMIN_*`, etc.).
+- **Strict Privacy Profile & Primary Trace Protection (`TB-03`, `TB-13`):** Production guard scrubs primary SQLite `traces`, SSE `EventBus` events, and approval queue arguments BEFORE persistence (`scrubTraces: false` fails startup in both `production` and `strict`); `--privacy-profile strict` refuses startup without explicit recursive `--shadow-allow-fields` and drops response bodies (`[OMITTED:DATA_MINIMIZATION]`) by default; `state.db` is `0o600` (`0o700` dirs) and `/api/v1/*` requires `--admin-token` or signed `admin`/`operator` role (`401` otherwise).
+- **Execution Idempotency, Action-Bound Approvals & Financial Integrity (`TB-04`, `TB-09`, `TB-11`):** Durable SQLite `execution_registry` bound to `(principal, operation, canonicalPayloadDigest)` replays persisted responses on duplicate retries (0 extra upstream calls), rejects conflicting key reuse (`idempotency_key_conflict`), holds `uncertain` drops until operator reconciliation (`POST /api/v1/executions/:key/reconcile`), and forwards `Idempotency-Key` upstream. Approvals bind structured decision `summary` (`amount`, `recipient`, `consequence`), 64-hex `requestDigest`, `principal`, `policySha256`, finite `expiresAt`, and authenticated `approvedBy`, then re-evaluate policy and atomically reserve SQLite `BEGIN IMMEDIATE` budgets before execution.
 - **MCP Protocol Restrictions (`TB-06`):** Production guard enforces an explicit `--allowed-mcp-methods` allowlist and evaluates policy-gated `resources/*` and `prompts/*` calls through `policy.yaml` (`mcp:<method>`), blocking unknown/unauthorized methods (`-32001`).
-- **Recursive Allowlists, Retention & Attestation Trust (`TB-07`, Cycle 01):** Recursive dot-path `--shadow-allow-fields` omits unlisted nested fields; `twinbox retention purge` / `POST /api/v1/retention/purge` verifiably deletes expired shadow records (preserving `0o600` perms) and SQLite traces; Ed25519 verification enforces trusted key-rings, expiry, and full-field signed-payload tamper checks.
+- **Signed Audit Retention Checkpoints & Attestation Trust (`TB-07`, `TB-10`, Cycle 01):** `twinbox retention purge` / `POST /api/v1/retention/purge` atomically writes HMAC-signed `retention_checkpoints` (`--checkpoint-secret`) inside `BEGIN IMMEDIATE` so `twinbox audit-chain` / `GET /api/v1/traces/verify` validates continuity across partial and complete trace purges and detects tampering; Ed25519 verification enforces trusted key-rings, expiry, and full-field signed-payload tamper checks.
 - **Assurance & Deployment Docs:** See [`docs/ASSURANCE_COVERAGE_AND_EVIDENCE.md`](./ASSURANCE_COVERAGE_AND_EVIDENCE.md) and [`docs/PRIVATE_DEPLOYMENT_HARDENING.md`](./PRIVATE_DEPLOYMENT_HARDENING.md).
 
 ```mermaid
 flowchart LR
-    Agent["Agent (Restricted Network)"] -->|"Short-Lived Signed Token\n+ Scoped Idempotency Key"| Guard["twinbox guard --profile production --offline"]
-    Guard -->|"HMAC + exp + iss/aud\n+ SQLite jti Revocation"| Proto["MCP Method Allowlist\n+ Resource Policy Gate"]
-    Proto -->|"Deny / Post-Approval Re-Eval\n+ BEGIN IMMEDIATE"| Budget[("SQLite state.db (0600)\nbudget_ledger + revoked_tokens\n+ Scrubbed traces")]
-    Guard -->|"Loopback/Allowlist +\nNo-Redirect + Guard Auth"| Upstream["Approved Upstream MCP"]
-    Guard -.->|"Opt-In 0600 Recursive Allowlist"| Shadow["shadow.jsonl + retention purge"]
+    Agent["Agent (Restricted Network)"] -->|"Typed Short-Lived Signed Token\n+ Idempotency-Key"| Guard["twinbox guard --profile production\n--privacy-profile strict --offline"]
+    Guard -->|"Rotated HMAC Ring +\nJTI Revocation & Replay"| Idem["Durable execution_registry\n(replay / conflict / uncertain)"]
+    Idem -->|"Action-Bound Approval\n(digest+policySha+summary)\n+ BEGIN IMMEDIATE Budget"| DB[("SQLite state.db (0600)\nexecution_registry + budget_ledger\n+ retention_checkpoints + scrubbed traces")]
+    Guard -->|"Allowlisted HTTP (No-Redirect)\nor Least-Privilege Stdio Child"| Upstream["Approved Upstream MCP"]
+    DB -->|"twinbox retention purge\n+ audit-chain --checkpoint-secret"| Audit["Signed Checkpoint Verification"]
 ```
 
 ---
 
 ## 4. Verification & Edge Cases
 
-All unit tests, security hardening regression suites, builds, cross-edition black-box conformance tests, example scenarios, dependency audits, and headless browser UI checks were verified at 100% pass rate with **0 TS <-> Go parity discrepancies**:
+All unit tests, security hardening regression suites, builds, cross-edition black-box conformance tests, offline sinkhole tests, example scenarios, dependency audits, and headless browser UI checks were verified at 100% pass rate with **0 TS <-> Go parity discrepancies**:
 
 ### Automated Test & Conformance Results
 
 | Suite | Target / Runtime | Result | Key Metrics |
 |---|---|---|---|
-| TypeScript Unit & Hardening Tests (`npm test`) | `packages/ts-{core,cli,sdk}` (`vitest@5.1.2`) | **23/23 PASSED** (7/7 files) | Covers Cycle 01 + Cycle 02 (`TB-01` through `TB-07`) |
+| TypeScript Unit & Hardening Tests (`npm test`) | `packages/ts-{core,cli,sdk}` (`vitest@5.1.2`) | **28/28 PASSED** (7/7 files) | Covers Cycle 01 + Cycle 02 (`TB-01`–`TB-07`) + Cycle 03 (`TB-09`–`TB-14`) |
 | Web Studio Production Build | `web-studio/` (`react@19.3.1`, `vite@8.4.0`, incl. `ArenaView.tsx`) | **0 TS/Vite Errors** | Embedded into Go binary via `//go:embed` |
-| Go Unit & Hardening Tests (`CGO_ENABLED=0 go test ./...`) | `go/internal/*` (`go1.27.4 darwin/arm64`) | **11/11 Packages PASSED** | Pure Go, zero CGO; covers `TB-01` through `TB-07` natively |
-| Black-Box Conformance (`--target=ts`) | Edition 1 (`runtime=node`, `edition=ts-node`) | **25/25 PASSED** | `snapshot=1ms`, `reset=2ms`; Cycle 02 checks #23–#25 PASS |
-| Black-Box Conformance (`--target=go`) | Edition 3 (`runtime=go`, `edition=go-binary`) | **25/25 PASSED** | `snapshot=6ms`, `reset=8ms`; Cycle 02 checks #23–#25 PASS |
-| Cross-Edition Parity Check (`--target=both`) | TS vs Go side-by-side | **100% MATCH** | **0 discrepancies** across all 25 checks |
+| Go Unit & Hardening Tests (`CGO_ENABLED=0 go test ./...`) | `go/internal/*` (`go1.27.4 darwin/arm64`) | **11/11 Packages PASSED** | Pure Go, zero CGO; covers `TB-01`–`TB-14` natively |
+| Black-Box Conformance (`--target=ts`) | Edition 1 (`runtime=node`, `edition=ts-node`) | **28/28 PASSED** | `snapshot=1ms`, `reset=2ms`; Cycle 03 checks #26–#28 PASS |
+| Black-Box Conformance (`--target=go`) | Edition 3 (`runtime=go`, `edition=go-binary`) | **28/28 PASSED** | `snapshot=8ms`, `reset=5ms`; Cycle 03 checks #26–#28 PASS |
+| Cross-Edition Parity Check (`--target=both`) | TS vs Go side-by-side | **100% MATCH** | **0 discrepancies** across all 28 checks |
+| Offline Air-Gapped Sinkhole Verification | `TWINBOX_OFFLINE=1` + unroutable proxy (`127.0.0.1:9`) | **PASSED** (`127ms`) | `refund-injection` completed with 0 external egress |
 | Live TwinBox Cloud E2E (`e2e-wrangler.mjs`) | Cloudflare Workers + D1 + SQLite DOs + TS/Go CLIs | **12/12 PASSED** | All 5 Enterprise Twins (`1ms` reset), 3-way Ed25519 interop, Air-Gapped Frontier license |
-| Security & Dependency Audit (`npm audit`) | OSS root + `web-studio` + Cloud root + `dashboard` | **0 Vulnerabilities** | `ws@8.23.1` override cleared Dependabot alert #1 |
+| Security & Dependency Audit (`npm audit`) | OSS root + `web-studio` + Cloud root + `dashboard` | **0 Vulnerabilities** | Clean across all package trees |
 
 ### Edge Cases Handled
 - **Node 23 `node:sqlite` flag ergonomics:** `packages/ts-cli` transparently handles `--experimental-sqlite` so users can run `node packages/ts-cli/dist/index.js` without manual flags, while `conformance/run-conformance.mjs` runs with zero external deps on plain `node`.

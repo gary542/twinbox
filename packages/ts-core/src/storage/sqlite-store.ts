@@ -10,6 +10,8 @@ import {
   type CustomRecordRow,
   type DomainTableName,
   type DurableBudgetStore,
+  type ExecutionClaimResult,
+  type RetentionCheckpoint,
   type RunRow,
   type SnapshotInfo,
   type StateDiff,
@@ -198,6 +200,33 @@ CREATE TABLE IF NOT EXISTS revoked_tokens (
   revoked_at_ms INTEGER NOT NULL,
   reason TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS consumed_token_jtis (
+  jti TEXT PRIMARY KEY,
+  consumed_at_ms INTEGER NOT NULL,
+  expires_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS execution_registry (
+  execution_key TEXT PRIMARY KEY,
+  principal TEXT NOT NULL,
+  operation TEXT NOT NULL,
+  payload_digest TEXT NOT NULL,
+  status TEXT NOT NULL,
+  response_json TEXT NOT NULL DEFAULT '',
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS retention_checkpoints (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  purged_through_seq INTEGER NOT NULL,
+  last_purged_hash TEXT NOT NULL,
+  next_seq INTEGER NOT NULL,
+  purged_count INTEGER NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  sig_hmac TEXT NOT NULL
+);
 `;
 
 function sanitizeLabel(label: string): string {
@@ -255,13 +284,32 @@ export class SqliteStore implements DurableBudgetStore {
     }
   }
 
+  private execWithBusyRetry(sql: string): void {
+    const sab = new Int32Array(new SharedArrayBuffer(4));
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 15; attempt++) {
+      try {
+        this.db.exec(sql);
+        return;
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+        if (!msg.includes("locked") && !msg.includes("busy")) {
+          throw err;
+        }
+        Atomics.wait(sab, 0, 0, 25 + attempt * 25);
+      }
+    }
+    throw lastErr;
+  }
+
   private open(): void {
     this.db = new DatabaseSync(this.dbPath);
-    this.db.exec("PRAGMA journal_mode = WAL;");
-    this.db.exec("PRAGMA busy_timeout = 5000;");
-    this.db.exec("PRAGMA synchronous = NORMAL;");
-    this.db.exec("PRAGMA foreign_keys = OFF;");
-    this.db.exec(SCHEMA_SQL);
+    this.execWithBusyRetry("PRAGMA busy_timeout = 5000;");
+    this.execWithBusyRetry("PRAGMA journal_mode = WAL;");
+    this.execWithBusyRetry("PRAGMA synchronous = NORMAL;");
+    this.execWithBusyRetry("PRAGMA foreign_keys = OFF;");
+    this.execWithBusyRetry(SCHEMA_SQL);
     this.ensureTraceHashColumns();
   }
 
@@ -808,7 +856,13 @@ export class SqliteStore implements DurableBudgetStore {
     const last = this.db
       .prepare("SELECT entry_hash FROM traces ORDER BY seq DESC LIMIT 1")
       .get() as { entry_hash?: string } | undefined;
-    const prevHash = last?.entry_hash && last.entry_hash.length > 0 ? last.entry_hash : "GENESIS";
+    let prevHash = last?.entry_hash && last.entry_hash.length > 0 ? last.entry_hash : "";
+    if (!prevHash) {
+      const ckpt = this.db
+        .prepare("SELECT last_purged_hash FROM retention_checkpoints ORDER BY id DESC LIMIT 1")
+        .get() as { last_purged_hash?: string } | undefined;
+      prevHash = ckpt?.last_purged_hash && ckpt.last_purged_hash.length > 0 ? ckpt.last_purged_hash : "GENESIS";
+    }
     const entryHash = SqliteStore.computeTraceHash(prevHash, normalized);
 
     const stmt = this.db.prepare(`
@@ -850,18 +904,85 @@ export class SqliteStore implements DurableBudgetStore {
     };
   }
 
-  public verifyTraceChain(): TraceChainVerification {
+  public static computeCheckpointSig(
+    ckpt: Omit<RetentionCheckpoint, "id" | "sig_hmac">,
+    secret?: string,
+  ): string {
+    const body = [
+      String(ckpt.purged_through_seq),
+      ckpt.last_purged_hash,
+      String(ckpt.next_seq),
+      String(ckpt.purged_count),
+      String(ckpt.created_at_ms),
+    ].join("|");
+    if (secret && secret.trim().length > 0) {
+      return `hmac-sha256:${crypto.createHmac("sha256", secret).update(body, "utf-8").digest("hex")}`;
+    }
+    return `sha256:${crypto.createHash("sha256").update(body, "utf-8").digest("hex")}`;
+  }
+
+  public verifyTraceChain(checkpointSecret?: string): TraceChainVerification {
+    const checkpoints = this.db
+      .prepare("SELECT * FROM retention_checkpoints ORDER BY id ASC")
+      .all() as unknown as RetentionCheckpoint[];
+
+    let latestCkpt: RetentionCheckpoint | undefined;
+    for (const c of checkpoints) {
+      if (checkpointSecret && !c.sig_hmac.startsWith("hmac-sha256:")) {
+        return {
+          valid: false,
+          total: 0,
+          tipHash: "GENESIS",
+          checkpoint: c,
+          reason: `Retention checkpoint #${c.id} lacks a trusted HMAC signature`,
+        };
+      }
+      const expectedSig = SqliteStore.computeCheckpointSig(
+        c,
+        checkpointSecret || (c.sig_hmac.startsWith("hmac-sha256:") ? undefined : ""),
+      );
+      if (checkpointSecret || c.sig_hmac.startsWith("sha256:")) {
+        const a = Buffer.from(c.sig_hmac, "utf-8");
+        const b = Buffer.from(expectedSig, "utf-8");
+        if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+          return {
+            valid: false,
+            total: 0,
+            tipHash: "GENESIS",
+            checkpoint: c,
+            reason: `Retention checkpoint #${c.id} signature verification failed (tamper detected)`,
+          };
+        }
+      }
+      latestCkpt = c;
+    }
+
     const rows = this.db
       .prepare("SELECT * FROM traces ORDER BY seq ASC")
       .all() as unknown as TraceRow[];
-    let expectedPrev = "GENESIS";
-    let tipHash = "GENESIS";
+    let expectedPrev = latestCkpt ? latestCkpt.last_purged_hash : "GENESIS";
+    let tipHash = expectedPrev;
+
+    if (latestCkpt && rows.length > 0) {
+      if ((rows[0].seq ?? 0) <= latestCkpt.purged_through_seq) {
+        return {
+          valid: false,
+          total: rows.length,
+          tipHash,
+          checkpoint: latestCkpt,
+          brokenAtSeq: rows[0].seq,
+          reason: `Retained trace #${rows[0].seq} violates checkpoint sequence boundary (${latestCkpt.purged_through_seq})`,
+        };
+      }
+    }
+
     for (const row of rows) {
       if (!row.entry_hash) {
         return {
           valid: false,
           total: rows.length,
           tipHash,
+          checkpoint: latestCkpt,
           brokenAtSeq: row.seq,
           reason: `Trace #${row.seq} is missing entry_hash`,
         };
@@ -871,6 +992,7 @@ export class SqliteStore implements DurableBudgetStore {
           valid: false,
           total: rows.length,
           tipHash,
+          checkpoint: latestCkpt,
           brokenAtSeq: row.seq,
           reason: `Trace #${row.seq} prev_hash mismatch (expected ${expectedPrev.slice(0, 12)}, got ${(row.prev_hash ?? "").slice(0, 12)})`,
         };
@@ -881,6 +1003,7 @@ export class SqliteStore implements DurableBudgetStore {
           valid: false,
           total: rows.length,
           tipHash,
+          checkpoint: latestCkpt,
           brokenAtSeq: row.seq,
           reason: `Trace #${row.seq} content tampered (hash mismatch)`,
         };
@@ -892,6 +1015,7 @@ export class SqliteStore implements DurableBudgetStore {
       valid: true,
       total: rows.length,
       tipHash,
+      ...(latestCkpt ? { checkpoint: latestCkpt } : {}),
     };
   }
 
@@ -1222,13 +1346,213 @@ export class SqliteStore implements DurableBudgetStore {
     return Boolean(row);
   }
 
-  // --- Verifiable trace retention purge (TB-07) ---
+  // --- Single-use JTI replay protection across instances (TB-14) ---
 
-  public purgeExpiredTraces(retentionDays: number, nowMs = Date.now()): { removed: number; kept: number } {
+  public tryConsumeTokenJti(jti: string, expiresAtMs: number, nowMs = Date.now()): boolean {
+    const clean = jti.trim();
+    if (!clean) return false;
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      this.db.prepare("DELETE FROM consumed_token_jtis WHERE expires_at_ms <= ?").run(nowMs);
+      const existing = this.db
+        .prepare("SELECT jti FROM consumed_token_jtis WHERE jti = ? LIMIT 1")
+        .get(clean);
+      if (existing) {
+        this.db.exec("ROLLBACK;");
+        return false;
+      }
+      this.db
+        .prepare("INSERT INTO consumed_token_jtis (jti, consumed_at_ms, expires_at_ms) VALUES (?, ?, ?)")
+        .run(clean, nowMs, expiresAtMs);
+      this.db.exec("COMMIT;");
+      return true;
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;");
+      } catch {}
+      throw err;
+    }
+  }
+
+  // --- Durable execution idempotency registry (TB-09) ---
+
+  public claimExecution(
+    executionKey: string,
+    principal: string,
+    operation: string,
+    payloadDigest: string,
+    nowMs = Date.now(),
+  ): ExecutionClaimResult {
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      const existing = this.db
+        .prepare(
+          "SELECT principal, operation, payload_digest, status, response_json FROM execution_registry WHERE execution_key = ? LIMIT 1",
+        )
+        .get(executionKey) as
+        | {
+            principal: string;
+            operation: string;
+            payload_digest: string;
+            status: string;
+            response_json: string;
+          }
+        | undefined;
+
+      if (!existing) {
+        this.db
+          .prepare(
+            "INSERT INTO execution_registry (execution_key, principal, operation, payload_digest, status, response_json, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, 'in_flight', '', ?, ?)",
+          )
+          .run(executionKey, principal, operation, payloadDigest, nowMs, nowMs);
+        this.db.exec("COMMIT;");
+        return { action: "execute" };
+      }
+
+      if (
+        existing.principal !== principal ||
+        existing.operation !== operation ||
+        existing.payload_digest !== payloadDigest
+      ) {
+        this.db.exec("ROLLBACK;");
+        return {
+          action: "conflict",
+          reason: "Idempotency key reused with conflicting principal, operation, or payload digest",
+        };
+      }
+
+      if (existing.status === "completed") {
+        this.db.exec("COMMIT;");
+        return { action: "replay", responseJson: existing.response_json };
+      }
+      if (existing.status === "in_flight") {
+        this.db.exec("ROLLBACK;");
+        return {
+          action: "in_flight",
+          reason: "Duplicate request rejected while identical execution is already in flight",
+        };
+      }
+      if (existing.status === "uncertain") {
+        this.db.exec("ROLLBACK;");
+        return {
+          action: "uncertain",
+          reason: "Previous execution outcome is uncertain; reconcile before retrying",
+        };
+      }
+
+      // Confirmed failed execution -> atomically reclaim as in_flight for safe retry
+      this.db
+        .prepare("UPDATE execution_registry SET status = 'in_flight', updated_at_ms = ? WHERE execution_key = ?")
+        .run(nowMs, executionKey);
+      this.db.exec("COMMIT;");
+      return { action: "execute" };
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;");
+      } catch {}
+      throw err;
+    }
+  }
+
+  public completeExecution(
+    executionKey: string,
+    status: "completed" | "failed" | "uncertain",
+    responseJson: string,
+    nowMs = Date.now(),
+  ): void {
+    this.db
+      .prepare(
+        "UPDATE execution_registry SET status = ?, response_json = ?, updated_at_ms = ? WHERE execution_key = ?",
+      )
+      .run(status, responseJson, nowMs, executionKey);
+  }
+
+  public reconcileExecution(
+    executionKey: string,
+    status: "completed" | "failed",
+    responseJson = "",
+    nowMs = Date.now(),
+  ): boolean {
+    const info = this.db
+      .prepare(
+        "UPDATE execution_registry SET status = ?, response_json = ?, updated_at_ms = ? WHERE execution_key = ?",
+      )
+      .run(status, responseJson, nowMs, executionKey);
+    return Number(info.changes ?? 0) > 0;
+  }
+
+  // --- Verifiable trace retention purge with atomic signed checkpoints (TB-07 & TB-10) ---
+
+  public purgeExpiredTraces(
+    retentionDays: number,
+    nowMs = Date.now(),
+    checkpointSecret?: string,
+  ): { removed: number; kept: number; checkpoint?: RetentionCheckpoint } {
     const days = Number.isFinite(retentionDays) && retentionDays >= 0 ? retentionDays : 7;
     const cutoffMs = nowMs - Math.floor(days * 86_400_000);
-    const info = this.db.prepare("DELETE FROM traces WHERE timestamp_ms < ?").run(cutoffMs);
-    const keptRow = this.db.prepare("SELECT COUNT(*) AS cnt FROM traces").get() as { cnt: number } | undefined;
-    return { removed: Number(info.changes ?? 0), kept: Number(keptRow?.cnt ?? 0) };
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      // Only purge a contiguous prefix (up to first non-expired trace) so hash-chain continuity is preserved!
+      const firstKept = this.db
+        .prepare("SELECT seq FROM traces WHERE timestamp_ms >= ? ORDER BY seq ASC LIMIT 1")
+        .get(cutoffMs) as { seq?: number } | undefined;
+
+      let lastExpired: { seq: number; entry_hash: string } | undefined;
+      let removed = 0;
+
+      if (firstKept?.seq !== undefined) {
+        lastExpired = this.db
+          .prepare("SELECT seq, entry_hash FROM traces WHERE seq < ? ORDER BY seq DESC LIMIT 1")
+          .get(firstKept.seq) as { seq: number; entry_hash: string } | undefined;
+        if (lastExpired) {
+          const info = this.db.prepare("DELETE FROM traces WHERE seq <= ?").run(lastExpired.seq);
+          removed = Number(info.changes ?? 0);
+        }
+      } else {
+        // Complete purge: all existing traces are expired
+        lastExpired = this.db
+          .prepare("SELECT seq, entry_hash FROM traces ORDER BY seq DESC LIMIT 1")
+          .get() as { seq: number; entry_hash: string } | undefined;
+        if (lastExpired) {
+          const info = this.db.prepare("DELETE FROM traces").run();
+          removed = Number(info.changes ?? 0);
+        }
+      }
+
+      let checkpoint: RetentionCheckpoint | undefined;
+      if (lastExpired && removed > 0) {
+        const nextSeq = firstKept?.seq ?? 0;
+        const base = {
+          purged_through_seq: lastExpired.seq,
+          last_purged_hash: lastExpired.entry_hash,
+          next_seq: nextSeq,
+          purged_count: removed,
+          created_at_ms: nowMs,
+        };
+        const sig = SqliteStore.computeCheckpointSig(base, checkpointSecret);
+        const ins = this.db
+          .prepare(
+            "INSERT INTO retention_checkpoints (purged_through_seq, last_purged_hash, next_seq, purged_count, created_at_ms, sig_hmac) VALUES (?, ?, ?, ?, ?, ?)",
+          )
+          .run(
+            base.purged_through_seq,
+            base.last_purged_hash,
+            base.next_seq,
+            base.purged_count,
+            base.created_at_ms,
+            sig,
+          );
+        checkpoint = { id: Number(ins.lastInsertRowid), ...base, sig_hmac: sig };
+      }
+
+      const keptRow = this.db.prepare("SELECT COUNT(*) AS cnt FROM traces").get() as { cnt: number } | undefined;
+      this.db.exec("COMMIT;");
+      return { removed, kept: Number(keptRow?.cnt ?? 0), ...(checkpoint ? { checkpoint } : {}) };
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;");
+      } catch {}
+      throw err;
+    }
   }
 }

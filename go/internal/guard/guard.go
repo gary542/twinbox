@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -42,35 +44,42 @@ var policyGatedMcpMethods = map[string]bool{
 	"prompts/list":             true,
 }
 
+var minimalChildEnvKeys = []string{"PATH", "HOME", "TMPDIR", "LANG", "TZ", "NODE_ENV"}
+
 var errRedirectBlocked = errors.New("upstream HTTP redirect blocked by egress containment policy")
 
 type Options struct {
-	PolicyPath            string
-	PolicyEngine          *policy.Engine
-	Profile               string // "dev" | "production"
-	Upstream              string // HTTP URL (http://...) or shell command for stdio upstream
-	Port                  int
-	Stdio                 bool
-	DataDir               string
-	SandboxID             string
-	StudioURL             string
-	ApprovalTimeout       time.Duration
-	RecordShadowPath      string
-	ShadowAllowFields     []string
-	ShadowOmitResponses   bool
-	ShadowRetentionDays   int
-	ScrubTraces           *bool
-	TraceRetentionDays    int
-	IdentitySecret        string
-	RequireSignedIdentity bool
-	IdentityMaxTTLSeconds int64
-	IdentityIssuer        string
-	IdentityAudience      string
-	AdminToken            string
-	AllowedUpstreamHosts  []string
-	AllowedMcpMethods     []string
-	UpstreamAuthHeader    string
-	Offline               bool
+	PolicyPath             string
+	PolicyEngine           *policy.Engine
+	Profile                string // "dev" | "production"
+	PrivacyProfile         string // "standard" | "strict"
+	Upstream               string // HTTP URL (http://...) or shell command for stdio upstream
+	Port                   int
+	Stdio                  bool
+	DataDir                string
+	SandboxID              string
+	StudioURL              string
+	ApprovalTimeout        time.Duration
+	RecordShadowPath       string
+	ShadowAllowFields      []string
+	ShadowOmitResponses    *bool
+	ShadowRetentionDays    int
+	ScrubTraces            *bool
+	TraceRetentionDays     int
+	IdentitySecret         string
+	IdentitySecrets        []string
+	RequireSignedIdentity  bool
+	RequireSingleUseTokens bool
+	IdentityMaxTTLSeconds  int64
+	IdentityIssuer         string
+	IdentityAudience       string
+	AdminToken             string
+	CheckpointSecret       string
+	AllowedUpstreamHosts   []string
+	AllowedMcpMethods      []string
+	UpstreamAuthHeader     string
+	StdioUpstreamEnv       map[string]string
+	Offline                bool
 }
 
 // RequestMeta carries per-request authentication, idempotency, and swarm headers.
@@ -85,38 +94,60 @@ type RequestMeta struct {
 	WorkflowID      string
 }
 
+// ApprovalSummary provides decision-critical context for human approvers without leaking secrets (TB-11).
+type ApprovalSummary struct {
+	Action      string   `json:"action"`
+	Recipient   string   `json:"recipient,omitempty"`
+	Destination string   `json:"destination,omitempty"`
+	Amount      *float64 `json:"amount,omitempty"`
+	Currency    string   `json:"currency,omitempty"`
+	Consequence string   `json:"consequence"`
+	Principal   string   `json:"principal"`
+	WorkflowID  string   `json:"workflowId"`
+}
+
 type ApprovalRequest struct {
-	ID         string         `json:"id"`
-	Tool       string         `json:"tool"`
-	Arguments  map[string]any `json:"arguments"`
-	RuleID     string         `json:"ruleId"`
-	Message    string         `json:"message"`
-	Status     string         `json:"status"` // pending|approved|denied
-	CreatedAt  string         `json:"createdAt"`
-	ResolvedAt string         `json:"resolvedAt,omitempty"`
-	Reason     string         `json:"reason,omitempty"`
+	ID            string           `json:"id"`
+	Tool          string           `json:"tool"`
+	Arguments     map[string]any   `json:"arguments"`
+	Summary       *ApprovalSummary `json:"summary,omitempty"`
+	RequestDigest string           `json:"requestDigest,omitempty"`
+	Principal     string           `json:"principal,omitempty"`
+	PolicySha256  string           `json:"policySha256,omitempty"`
+	ExpiresAt     string           `json:"expiresAt,omitempty"`
+	ApprovedBy    string           `json:"approvedBy,omitempty"`
+	RuleID        string           `json:"ruleId"`
+	Message       string           `json:"message"`
+	Status        string           `json:"status"` // pending|approved|denied|timeout
+	CreatedAt     string           `json:"createdAt"`
+	ResolvedAt    string           `json:"resolvedAt,omitempty"`
+	Reason        string           `json:"reason,omitempty"`
 }
 
 type Proxy struct {
-	opts                  Options
-	profile               string
-	offline               bool
-	identitySecret        string
-	requireSignedIdentity bool
-	identityMaxTTL        int64
-	identityIssuer        string
-	identityAudience      string
-	adminToken            string
-	allowedMcpMethods     map[string]bool
-	upstreamAuthName      string
-	upstreamAuthValue     string
-	policyEng             *policy.Engine
-	store                 *storage.Store
-	shadowRec             *shadow.Recorder
-	traceScrubber         *shadow.Scrubber
-	omitTraceResponses    bool
-	traceRetentionDays    int
-	client                *http.Client
+	opts                   Options
+	profile                string
+	privacyProfile         string
+	offline                bool
+	identitySecretRing     []string
+	requireSignedIdentity  bool
+	requireSingleUseTokens bool
+	identityMaxTTL         int64
+	identityIssuer         string
+	identityAudience       string
+	adminToken             string
+	checkpointSecret       string
+	allowedMcpMethods      map[string]bool
+	upstreamAuthName       string
+	upstreamAuthValue      string
+	policyEng              *policy.Engine
+	store                  *storage.Store
+	shadowRec              *shadow.Recorder
+	traceScrubber          *shadow.Scrubber
+	summaryScrubber        *shadow.Scrubber
+	omitTraceResponses     bool
+	traceRetentionDays     int
+	client                 *http.Client
 
 	mu        sync.Mutex
 	approvals map[string]*ApprovalRequest
@@ -127,6 +158,22 @@ type Proxy struct {
 	upCmd    *exec.Cmd
 	upStdin  io.WriteCloser
 	upStdout *bufio.Reader
+}
+
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func resolvePrivacyProfile(explicit string) string {
+	v := strings.ToLower(strings.TrimSpace(explicit))
+	if v == "strict" || v == "standard" {
+		return v
+	}
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("TWINBOX_PRIVACY_PROFILE")), "strict") {
+		return "strict"
+	}
+	return "standard"
 }
 
 func isLoopbackHost(hostname string) bool {
@@ -145,12 +192,10 @@ func validateUpstreamHost(upstream string, allowlist []string, profile string, o
 	}
 	host := strings.ToLower(parsed.Hostname())
 
-	// TB-02: Air-gapped offline mode permits ONLY loopback HTTP upstreams (or stdio)
 	if offline && !isLoopbackHost(host) {
 		return fmt.Errorf("air-gapped offline mode blocks non-loopback HTTP upstream host %q (only loopback or stdio permitted)", host)
 	}
 
-	// TB-02: Production profile requires an explicit upstream host allowlist for HTTP upstreams
 	cleaned := make([]string, 0, len(allowlist))
 	for _, h := range allowlist {
 		if t := strings.ToLower(strings.TrimSpace(h)); t != "" {
@@ -183,6 +228,74 @@ func parseAuthHeader(raw string) (string, string) {
 	return strings.TrimSpace(trimmed[:idx]), strings.TrimSpace(trimmed[idx+1:])
 }
 
+func buildApprovalSummary(tool string, args map[string]any, principal, workflowID string, sc *shadow.Scrubber) *ApprovalSummary {
+	cleanStr := func(keys ...string) string {
+		for _, k := range keys {
+			if v, ok := args[k].(string); ok && strings.TrimSpace(v) != "" {
+				s, _, _ := sc.ScrubValue(strings.TrimSpace(v), false)
+				str, _ := s.(string)
+				if len(str) > 120 {
+					str = str[:120]
+				}
+				return str
+			}
+		}
+		return ""
+	}
+	recipient := cleanStr("recipient", "to", "charge", "charge_id", "user_id")
+	dest := cleanStr("destination", "channel", "uri")
+	if dest == "" {
+		if o, ok := args["owner"].(string); ok {
+			if r, ok2 := args["repo"].(string); ok2 && o != "" && r != "" {
+				dest = o + "/" + r
+			}
+		}
+	}
+	var amount *float64
+	if rawAmt, exists := args["amount"]; exists {
+		switch v := rawAmt.(type) {
+		case float64:
+			cp := v
+			amount = &cp
+		case int:
+			cp := float64(v)
+			amount = &cp
+		case int64:
+			cp := float64(v)
+			amount = &cp
+		}
+	}
+	currency := cleanStr("currency")
+	if currency == "" && amount != nil {
+		currency = "usd"
+	}
+	consequence := fmt.Sprintf("Execute external tool %q", tool)
+	if amount != nil {
+		consequence = fmt.Sprintf("Financial action %q for amount=%g (%s)", tool, *amount, currency)
+		if recipient != "" {
+			consequence += " targeting " + recipient
+		}
+	} else if dest != "" {
+		consequence = fmt.Sprintf("Action %q targeting destination %s", tool, dest)
+	}
+	if principal == "" {
+		principal = "default"
+	}
+	if workflowID == "" {
+		workflowID = "default"
+	}
+	return &ApprovalSummary{
+		Action:      tool,
+		Recipient:   recipient,
+		Destination: dest,
+		Amount:      amount,
+		Currency:    currency,
+		Consequence: consequence,
+		Principal:   principal,
+		WorkflowID:  workflowID,
+	}
+}
+
 func NewProxy(opts Options) (*Proxy, error) {
 	if opts.Port == 0 {
 		opts.Port = 4320
@@ -198,15 +311,40 @@ func NewProxy(opts Options) (*Proxy, error) {
 	}
 
 	prof := policy.ResolveProfile(opts.Profile)
+	privProf := resolvePrivacyProfile(opts.PrivacyProfile)
 	offline := opts.Offline || os.Getenv("TWINBOX_OFFLINE") == "1" || strings.EqualFold(os.Getenv("TWINBOX_OFFLINE"), "true")
-	idSecret := strings.TrimSpace(opts.IdentitySecret)
-	if idSecret == "" {
-		idSecret = strings.TrimSpace(os.Getenv("TWINBOX_IDENTITY_SECRET"))
+
+	// TB-14: Support comma-separated or slice signing secret ring for zero-downtime key rotation
+	rawRing := append([]string{}, opts.IdentitySecrets...)
+	idSecStr := strings.TrimSpace(opts.IdentitySecret)
+	if idSecStr == "" {
+		idSecStr = strings.TrimSpace(os.Getenv("TWINBOX_IDENTITY_SECRET"))
 	}
+	if idSecStr != "" {
+		rawRing = append(rawRing, strings.Split(idSecStr, ",")...)
+	}
+	secretRing := make([]string, 0, len(rawRing))
+	for _, s := range rawRing {
+		if t := strings.TrimSpace(s); len(t) >= 16 {
+			secretRing = append(secretRing, t)
+		}
+	}
+
 	adminTok := strings.TrimSpace(opts.AdminToken)
 	if adminTok == "" {
 		adminTok = strings.TrimSpace(os.Getenv("TWINBOX_ADMIN_TOKEN"))
 	}
+	ckptSec := strings.TrimSpace(opts.CheckpointSecret)
+	if ckptSec == "" {
+		ckptSec = strings.TrimSpace(os.Getenv("TWINBOX_CHECKPOINT_SECRET"))
+	}
+	if ckptSec == "" && len(secretRing) > 0 {
+		ckptSec = secretRing[0]
+	}
+	if ckptSec == "" {
+		ckptSec = adminTok
+	}
+
 	issuer := strings.TrimSpace(opts.IdentityIssuer)
 	if issuer == "" {
 		issuer = strings.TrimSpace(os.Getenv("TWINBOX_IDENTITY_ISSUER"))
@@ -221,12 +359,28 @@ func NewProxy(opts Options) (*Proxy, error) {
 	}
 
 	// TB-01: Signed identity authentication is MANDATORY in production profile
-	requireSigned := opts.RequireSignedIdentity || idSecret != ""
+	requireSigned := opts.RequireSignedIdentity || len(secretRing) > 0
 	if prof == policy.ProfileProduction {
 		requireSigned = true
 	}
-	if requireSigned && len(idSecret) < 16 {
+	if requireSigned && len(secretRing) == 0 {
 		return nil, fmt.Errorf("twinbox guard requires a valid --identity-secret / TWINBOX_IDENTITY_SECRET (>= 16 chars) when production profile or signed identity is enabled (TB-01 fail-closed)")
+	}
+
+	// TB-13: Strict privacy profile & non-overridable production trace scrubbing
+	if prof == policy.ProfileProduction && opts.ScrubTraces != nil && !*opts.ScrubTraces {
+		return nil, fmt.Errorf("primary trace scrubbing cannot be disabled in production profile (TB-13 fail-closed)")
+	}
+	if privProf == "strict" {
+		if opts.ScrubTraces != nil && !*opts.ScrubTraces {
+			return nil, fmt.Errorf("strict privacy profile prohibits disabling trace scrubbing (TB-13)")
+		}
+		if opts.ShadowOmitResponses != nil && !*opts.ShadowOmitResponses {
+			return nil, fmt.Errorf("strict privacy profile prohibits persisting response bodies (TB-13)")
+		}
+		if len(opts.ShadowAllowFields) == 0 {
+			return nil, fmt.Errorf("strict privacy profile requires explicit recursive --shadow-allow-fields schema allowlist (TB-13)")
+		}
 	}
 
 	upAuthRaw := opts.UpstreamAuthHeader
@@ -235,12 +389,10 @@ func NewProxy(opts Options) (*Proxy, error) {
 	}
 	upAuthName, upAuthVal := parseAuthHeader(upAuthRaw)
 
-	// TB-02: Validate upstream host allowlist & air-gapped loopback restriction upfront
 	if err := validateUpstreamHost(opts.Upstream, opts.AllowedUpstreamHosts, prof, offline); err != nil {
 		return nil, err
 	}
 
-	// TB-06: Explicit MCP method allowlist
 	methods := defaultProdMcpMethods
 	if len(opts.AllowedMcpMethods) > 0 {
 		methods = opts.AllowedMcpMethods
@@ -287,14 +439,17 @@ func NewProxy(opts Options) (*Proxy, error) {
 		eng.SetBudgetStore(st)
 	}
 
-	// TB-03: Primary trace scrubber enabled automatically in production (or opt-in)
-	scrubPrimary := prof == policy.ProfileProduction
+	scrubPrimary := privProf == "strict" || prof == policy.ProfileProduction
 	if opts.ScrubTraces != nil {
 		scrubPrimary = *opts.ScrubTraces
 	}
 	var traceScrubber *shadow.Scrubber
 	if scrubPrimary {
 		traceScrubber = shadow.NewScrubber(opts.ShadowAllowFields)
+	}
+	omitResp := privProf == "strict"
+	if opts.ShadowOmitResponses != nil {
+		omitResp = *opts.ShadowOmitResponses
 	}
 	traceRet := opts.TraceRetentionDays
 	if traceRet <= 0 {
@@ -308,7 +463,7 @@ func NewProxy(opts Options) (*Proxy, error) {
 	if strings.TrimSpace(opts.RecordShadowPath) != "" {
 		shadowRec, err = shadow.NewRecorderWithOptions(opts.RecordShadowPath, shadow.RecorderOptions{
 			AllowFields:   opts.ShadowAllowFields,
-			OmitResponses: opts.ShadowOmitResponses,
+			OmitResponses: omitResp,
 			RetentionDays: opts.ShadowRetentionDays,
 		})
 		if err != nil {
@@ -318,7 +473,6 @@ func NewProxy(opts Options) (*Proxy, error) {
 		_, _ = shadowRec.PurgeExpired(time.Now().UTC())
 	}
 
-	// TB-02: Disable automatic HTTP 3xx redirects on upstream HTTP client
 	httpClient := &http.Client{
 		Timeout: 30 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -327,27 +481,31 @@ func NewProxy(opts Options) (*Proxy, error) {
 	}
 
 	return &Proxy{
-		opts:                  opts,
-		profile:               prof,
-		offline:               offline,
-		identitySecret:        idSecret,
-		requireSignedIdentity: requireSigned,
-		identityMaxTTL:        maxTTL,
-		identityIssuer:        issuer,
-		identityAudience:      audience,
-		adminToken:            adminTok,
-		allowedMcpMethods:     allowedMethods,
-		upstreamAuthName:      upAuthName,
-		upstreamAuthValue:     upAuthVal,
-		policyEng:             eng,
-		store:                 st,
-		shadowRec:             shadowRec,
-		traceScrubber:         traceScrubber,
-		omitTraceResponses:    opts.ShadowOmitResponses,
-		traceRetentionDays:    traceRet,
-		client:                httpClient,
-		approvals:             make(map[string]*ApprovalRequest),
-		waiters:               make(map[string]chan string),
+		opts:                   opts,
+		profile:                prof,
+		privacyProfile:         privProf,
+		offline:                offline,
+		identitySecretRing:     secretRing,
+		requireSignedIdentity:  requireSigned,
+		requireSingleUseTokens: opts.RequireSingleUseTokens,
+		identityMaxTTL:         maxTTL,
+		identityIssuer:         issuer,
+		identityAudience:       audience,
+		adminToken:             adminTok,
+		checkpointSecret:       ckptSec,
+		allowedMcpMethods:      allowedMethods,
+		upstreamAuthName:       upAuthName,
+		upstreamAuthValue:      upAuthVal,
+		policyEng:              eng,
+		store:                  st,
+		shadowRec:              shadowRec,
+		traceScrubber:          traceScrubber,
+		summaryScrubber:        shadow.NewScrubber(nil),
+		omitTraceResponses:     omitResp,
+		traceRetentionDays:     traceRet,
+		client:                 httpClient,
+		approvals:              make(map[string]*ApprovalRequest),
+		waiters:                make(map[string]chan string),
 	}, nil
 }
 
@@ -355,17 +513,27 @@ func (p *Proxy) RevokeToken(jti, reason string) error {
 	return p.store.RevokeToken(jti, reason)
 }
 
+func (p *Proxy) ReconcileExecution(executionKey, status, responseJSON string) (bool, error) {
+	return p.store.ReconcileExecution(executionKey, status, responseJSON, time.Now().UnixMilli())
+}
+
+func (p *Proxy) VerifyTraceChain() (storage.TraceChainVerification, error) {
+	return p.store.VerifyTraceChain(p.checkpointSecret)
+}
+
 func (p *Proxy) PurgeExpired(now time.Time) (map[string]any, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	tRem, tKept, err := p.store.PurgeExpiredTraces(float64(p.traceRetentionDays), now.UnixMilli())
+	tRem, tKept, ckpt, err := p.store.PurgeExpiredTracesWithCheckpoint(float64(p.traceRetentionDays), now.UnixMilli(), p.checkpointSecret)
 	if err != nil {
 		return nil, err
 	}
-	out := map[string]any{
-		"traces": map[string]any{"removed": tRem, "kept": tKept},
+	traceInfo := map[string]any{"removed": tRem, "kept": tKept}
+	if ckpt != nil {
+		traceInfo["checkpoint"] = ckpt
 	}
+	out := map[string]any{"traces": traceInfo}
 	if p.shadowRec != nil {
 		if sRes, err := p.shadowRec.PurgeExpired(now); err == nil {
 			out["shadow"] = sRes
@@ -407,9 +575,9 @@ func (p *Proxy) minimizeForPrimaryTrace(args map[string]any, resp any) (map[stri
 	return sArgs, sResp
 }
 
-func (p *Proxy) isAdminAuthorized(r *http.Request) bool {
+func (p *Proxy) authenticateAdmin(r *http.Request) (bool, string) {
 	if p.profile != policy.ProfileProduction && p.adminToken == "" {
-		return true
+		return true, "dev-operator"
 	}
 	hdr := strings.TrimSpace(r.Header.Get("X-TwinBox-Admin-Token"))
 	if hdr == "" {
@@ -419,25 +587,29 @@ func (p *Proxy) isAdminAuthorized(r *http.Request) bool {
 		}
 	}
 	if p.adminToken != "" && hdr != "" && subtle.ConstantTimeCompare([]byte(hdr), []byte(p.adminToken)) == 1 {
-		return true
+		if approver := strings.TrimSpace(r.Header.Get("X-TwinBox-Approver")); approver != "" {
+			return true, approver
+		}
+		return true, "admin-token-operator"
 	}
 	idTok := r.Header.Get("X-TwinBox-Identity-Token")
 	if idTok == "" {
 		idTok = r.Header.Get("Authorization")
 	}
-	if p.identitySecret != "" && idTok != "" {
-		res := policy.VerifyAgentIdentityTokenWithOptions(idTok, p.identitySecret, policy.VerifyIdentityOptions{
+	if len(p.identitySecretRing) > 0 && idTok != "" {
+		res := policy.VerifyAgentIdentityTokenWithOptions(idTok, "", policy.VerifyIdentityOptions{
 			RequireExpiry:    p.profile == policy.ProfileProduction,
 			MaxTTLSeconds:    p.identityMaxTTL,
 			ExpectedIssuer:   p.identityIssuer,
 			ExpectedAudience: p.identityAudience,
+			SecretRing:       p.identitySecretRing,
 			IsRevoked:        p.store.IsTokenRevoked,
 		})
 		if res.Valid && res.Claims != nil && (res.Claims.AgentRole == "admin" || res.Claims.AgentRole == "operator") {
-			return true
+			return true, res.Claims.AgentRole + ":" + res.Claims.AgentID
 		}
 	}
-	return false
+	return false, ""
 }
 
 func (p *Proxy) HandleJSONRPC(ctx context.Context, rawReq []byte) ([]byte, int) {
@@ -493,15 +665,24 @@ func (p *Proxy) HandleJSONRPCWithMeta(ctx context.Context, rawReq []byte, meta R
 		params = map[string]any{}
 	}
 
-	// TB-01 & TB-05: Authenticate agent identity & token lifecycle BEFORE any method reaches upstream
+	// TB-01, TB-05 & TB-14: Authenticate agent identity, key ring, strict typed lifecycle, revocation & replay
 	swarm := meta
 	if p.requireSignedIdentity {
-		idRes := policy.VerifyAgentIdentityTokenWithOptions(meta.IdentityToken, p.identitySecret, policy.VerifyIdentityOptions{
+		var consumeFn func(string, int64) bool
+		if p.requireSingleUseTokens {
+			consumeFn = func(jti string, expMs int64) bool {
+				ok, err := p.store.TryConsumeTokenJti(jti, expMs, time.Now().UnixMilli())
+				return err == nil && ok
+			}
+		}
+		idRes := policy.VerifyAgentIdentityTokenWithOptions(meta.IdentityToken, "", policy.VerifyIdentityOptions{
 			RequireExpiry:    p.profile == policy.ProfileProduction,
 			MaxTTLSeconds:    p.identityMaxTTL,
 			ExpectedIssuer:   p.identityIssuer,
 			ExpectedAudience: p.identityAudience,
+			SecretRing:       p.identitySecretRing,
 			IsRevoked:        p.store.IsTokenRevoked,
+			TryConsumeJti:    consumeFn,
 		})
 		if !idRes.Valid || idRes.Claims == nil {
 			errMsg := "Guardrail identity authentication failed: " + idRes.Reason
@@ -579,7 +760,7 @@ func (p *Proxy) HandleJSONRPCWithMeta(ctx context.Context, rawReq []byte, meta R
 				}
 			}
 		}
-		respBytes, _, _, err := p.forwardUpstream(ctx, rawReq)
+		respBytes, _, _, err := p.forwardUpstream(ctx, rawReq, "")
 		if err != nil {
 			return rpcErrorBytes(id, -32603, "Upstream MCP error: "+err.Error(), nil), http.StatusOK
 		}
@@ -592,9 +773,58 @@ func (p *Proxy) HandleJSONRPCWithMeta(ctx context.Context, rawReq []byte, meta R
 		args = map[string]any{}
 	}
 	argsJSON, _ := json.Marshal(args)
-	reqID := strings.TrimSpace(swarm.IdempotencyKey)
+	canonBytes, _ := json.Marshal(map[string]any{"args": args, "tool": toolName})
+	canonicalPayloadDigest := sha256Hex(string(canonBytes))
+
+	principal := swarm.AgentID
+	if principal == "" {
+		principal = "default"
+	}
+	rawIdemKey := strings.TrimSpace(swarm.IdempotencyKey)
+	reqID := rawIdemKey
 	if reqID == "" {
 		reqID = "grd_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+	}
+
+	// TB-09: Durable execution idempotency registry bound to principal, operation & canonical payload digest
+	execKey := ""
+	if rawIdemKey != "" {
+		execKey = rawIdemKey
+		claim, cerr := p.store.ClaimExecution(execKey, principal, toolName, canonicalPayloadDigest, time.Now().UnixMilli())
+		if cerr == nil {
+			if claim.Action == "replay" && claim.ResponseJSON != "" {
+				var cached map[string]any
+				if json.Unmarshal([]byte(claim.ResponseJSON), &cached) == nil {
+					cached["id"] = id
+					replayed, _ := json.Marshal(cached)
+					return replayed, http.StatusOK
+				}
+			}
+			if claim.Action == "conflict" || claim.Action == "in_flight" || claim.Action == "uncertain" {
+				ruleID := "execution_" + claim.Action
+				if claim.Action == "conflict" {
+					ruleID = "idempotency_key_conflict"
+				} else if claim.Action == "uncertain" {
+					ruleID = "execution_uncertain_pending_reconciliation"
+				}
+				errMsg := fmt.Sprintf("Execution idempotency guard (%s): %s", ruleID, claim.Reason)
+				respBytes := rpcErrorBytes(id, -32001, errMsg, map[string]any{
+					"ruleId":       ruleID,
+					"executionKey": execKey,
+					"status":       claim.Action,
+				})
+				var respObj any
+				_ = json.Unmarshal(respBytes, &respObj)
+				p.recordTrace(toolName, args, respObj, 409, start, "deny", ruleID, errMsg, swarm)
+				return respBytes, http.StatusOK
+			}
+		}
+	}
+
+	releaseFailed := func(respBytes []byte) {
+		if execKey != "" {
+			_ = p.store.CompleteExecution(execKey, "failed", string(respBytes), time.Now().UnixMilli())
+		}
 	}
 
 	evalRes := p.policyEng.Evaluate(policy.EvalInput{
@@ -625,6 +855,7 @@ func (p *Proxy) HandleJSONRPCWithMeta(ctx context.Context, rawReq []byte, meta R
 			errData["budget"] = evalRes.Budget
 		}
 		respBytes := rpcErrorBytes(id, -32001, errMsg, errData)
+		releaseFailed(respBytes)
 		var respObj any
 		_ = json.Unmarshal(respBytes, &respObj)
 		p.recordTrace(toolName, args, respObj, 403, start, "deny", evalRes.RuleID, errMsg, swarm)
@@ -632,9 +863,11 @@ func (p *Proxy) HandleJSONRPCWithMeta(ctx context.Context, rawReq []byte, meta R
 	}
 
 	if evalRes.Decision == "require_approval" {
-		// TB-03: Minimize args held in approval queue when primary trace scrubbing is active
+		// TB-11: Action-bound approval with decision summary, digest, principal, policySha256 & expiry
 		safeApprovalArgs, _ := p.minimizeForPrimaryTrace(args, nil)
-		approved, reason := p.awaitApproval(ctx, toolName, safeApprovalArgs, evalRes)
+		summary := buildApprovalSummary(toolName, args, principal, swarm.WorkflowID, p.summaryScrubber)
+		polHash := sha256Hex(p.policyEng.GetDocument().YAML)
+		reqObj, approved, reason := p.awaitApproval(ctx, toolName, safeApprovalArgs, summary, canonicalPayloadDigest, principal, polHash, evalRes)
 		if !approved {
 			errMsg := evalRes.Message
 			if reason != "" {
@@ -644,13 +877,40 @@ func (p *Proxy) HandleJSONRPCWithMeta(ctx context.Context, rawReq []byte, meta R
 				errMsg = fmt.Sprintf("Approval denied or timed out for tool %q", toolName)
 			}
 			respBytes := rpcErrorBytes(id, -32002, errMsg, map[string]any{
-				"ruleId":   evalRes.RuleID,
-				"severity": evalRes.Severity,
-				"decision": "require_approval",
+				"approvalId": reqObj.ID,
+				"ruleId":     evalRes.RuleID,
+				"severity":   evalRes.Severity,
+				"decision":   "require_approval",
 			})
+			releaseFailed(respBytes)
 			var respObj any
 			_ = json.Unmarshal(respBytes, &respObj)
 			p.recordTrace(toolName, args, respObj, 403, start, "require_approval", evalRes.RuleID, errMsg, swarm)
+			return respBytes, http.StatusOK
+		}
+
+		// TB-11: Re-verify binding (digest, principal, policy version & expiry) before executing!
+		currentPolHash := sha256Hex(p.policyEng.GetDocument().YAML)
+		bindErr := ""
+		if reqObj.RequestDigest != canonicalPayloadDigest {
+			bindErr = "Approval requestDigest mismatch"
+		} else if reqObj.Principal != principal {
+			bindErr = "Approval principal mismatch"
+		} else if reqObj.PolicySha256 != currentPolHash {
+			bindErr = "Active policy changed after approval was created"
+		} else if expT, err := time.Parse(time.RFC3339, reqObj.ExpiresAt); err == nil && !expT.After(time.Now().UTC()) {
+			bindErr = "Approval expired before execution"
+		}
+		if bindErr != "" {
+			errMsg := "Approval binding check failed: " + bindErr
+			respBytes := rpcErrorBytes(id, -32001, errMsg, map[string]any{
+				"ruleId":     "approval_binding_failed",
+				"approvalId": reqObj.ID,
+			})
+			releaseFailed(respBytes)
+			var respObj any
+			_ = json.Unmarshal(respBytes, &respObj)
+			p.recordTrace(toolName, args, respObj, 403, start, "deny", "approval_binding_failed", errMsg, swarm)
 			return respBytes, http.StatusOK
 		}
 
@@ -680,6 +940,7 @@ func (p *Proxy) HandleJSONRPCWithMeta(ctx context.Context, rawReq []byte, meta R
 				errData["budget"] = evalRes.Budget
 			}
 			respBytes := rpcErrorBytes(id, -32001, errMsg, errData)
+			releaseFailed(respBytes)
 			var respObj any
 			_ = json.Unmarshal(respBytes, &respObj)
 			p.recordTrace(toolName, args, respObj, 403, start, "deny", evalRes.RuleID, errMsg, swarm)
@@ -687,8 +948,8 @@ func (p *Proxy) HandleJSONRPCWithMeta(ctx context.Context, rawReq []byte, meta R
 		}
 	}
 
-	// Forward allowed call upstream
-	respBytes, status, uncertain, err := p.forwardUpstream(ctx, rawReq)
+	// Forward allowed call upstream (passing Idempotency-Key where supported)
+	respBytes, status, uncertain, err := p.forwardUpstream(ctx, rawReq, rawIdemKey)
 	confirmedFail := false
 	if err != nil {
 		if errors.Is(err, errRedirectBlocked) {
@@ -707,15 +968,25 @@ func (p *Proxy) HandleJSONRPCWithMeta(ctx context.Context, rawReq []byte, meta R
 		}
 	}
 
-	// TB-04: Reconcile budget reservation cleanly on uncertain outcome vs confirmed upstream error
+	// TB-04 & TB-09: Persist execution outcome & reconcile budget reservations
 	budgetKey := evalRes.BudgetRequestKey
 	if budgetKey == "" {
 		budgetKey = reqID
 	}
 	if uncertain {
 		_, _ = p.policyEng.MarkBudgetUncertain(budgetKey)
-	} else if confirmedFail && p.policyEng.ShouldReleaseBudgetOnUpstreamError(toolName) {
-		_, _ = p.policyEng.RollbackBudgetRequest(budgetKey)
+		if execKey != "" {
+			_ = p.store.CompleteExecution(execKey, "uncertain", string(respBytes), time.Now().UnixMilli())
+		}
+	} else if confirmedFail {
+		if p.policyEng.ShouldReleaseBudgetOnUpstreamError(toolName) {
+			_, _ = p.policyEng.RollbackBudgetRequest(budgetKey)
+		}
+		if execKey != "" {
+			_ = p.store.CompleteExecution(execKey, "failed", string(respBytes), time.Now().UnixMilli())
+		}
+	} else if execKey != "" {
+		_ = p.store.CompleteExecution(execKey, "completed", string(respBytes), time.Now().UnixMilli())
 	}
 
 	var respObj any
@@ -724,16 +995,29 @@ func (p *Proxy) HandleJSONRPCWithMeta(ctx context.Context, rawReq []byte, meta R
 	return respBytes, http.StatusOK
 }
 
-func (p *Proxy) awaitApproval(ctx context.Context, tool string, args map[string]any, evalRes policy.EvalResult) (bool, string) {
+func (p *Proxy) awaitApproval(
+	ctx context.Context,
+	tool string,
+	args map[string]any,
+	summary *ApprovalSummary,
+	requestDigest, principal, policySha256 string,
+	evalRes policy.EvalResult,
+) (*ApprovalRequest, bool, string) {
 	id := "apr_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
+	now := time.Now().UTC()
 	req := &ApprovalRequest{
-		ID:        id,
-		Tool:      tool,
-		Arguments: args,
-		RuleID:    evalRes.RuleID,
-		Message:   evalRes.Message,
-		Status:    "pending",
-		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+		ID:            id,
+		Tool:          tool,
+		Arguments:     args,
+		Summary:       summary,
+		RequestDigest: requestDigest,
+		Principal:     principal,
+		PolicySha256:  policySha256,
+		ExpiresAt:     now.Add(p.opts.ApprovalTimeout).Format(time.RFC3339),
+		RuleID:        evalRes.RuleID,
+		Message:       evalRes.Message,
+		Status:        "pending",
+		CreatedAt:     now.Format(time.RFC3339),
 	}
 	ch := make(chan string, 1)
 	p.mu.Lock()
@@ -746,34 +1030,53 @@ func (p *Proxy) awaitApproval(ctx context.Context, tool string, args map[string]
 
 	select {
 	case decision := <-ch:
-		return decision == "approve", ""
+		return req, decision == "approve", ""
 	case <-timer.C:
 		p.mu.Lock()
-		req.Status = "denied"
+		req.Status = "timeout"
 		req.Reason = "approval_timeout"
 		req.ResolvedAt = time.Now().UTC().Format(time.RFC3339)
 		delete(p.waiters, id)
 		p.mu.Unlock()
-		return false, "Approval request timed out"
+		return req, false, "Approval request timed out"
 	case <-ctx.Done():
-		return false, "Request canceled"
+		return req, false, "Request canceled"
 	}
 }
 
 func (p *Proxy) ResolveApproval(id, decision, reason string) (*ApprovalRequest, bool) {
+	return p.ResolveApprovalWithOptions(id, decision, reason, "", "")
+}
+
+func (p *Proxy) ResolveApprovalWithOptions(id, decision, reason, approvedBy, expectedDigest string) (*ApprovalRequest, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	req, ok := p.approvals[id]
-	if !ok {
+	if !ok || req.Status != "pending" {
 		return nil, false
 	}
+	now := time.Now().UTC()
 	if decision == "approve" {
+		if expT, err := time.Parse(time.RFC3339, req.ExpiresAt); err == nil && !expT.After(now) {
+			req.Status = "timeout"
+			req.Reason = "Approval expired before resolution"
+			req.ResolvedAt = now.Format(time.RFC3339)
+			if ch, exists := p.waiters[id]; exists {
+				ch <- "deny"
+				delete(p.waiters, id)
+			}
+			return nil, false
+		}
+		if expectedDigest != "" && req.RequestDigest != "" && expectedDigest != req.RequestDigest {
+			return nil, false
+		}
 		req.Status = "approved"
 	} else {
 		req.Status = "denied"
 	}
 	req.Reason = reason
-	req.ResolvedAt = time.Now().UTC().Format(time.RFC3339)
+	req.ApprovedBy = approvedBy
+	req.ResolvedAt = now.Format(time.RFC3339)
 	if ch, exists := p.waiters[id]; exists {
 		ch <- decision
 		delete(p.waiters, id)
@@ -781,7 +1084,7 @@ func (p *Proxy) ResolveApproval(id, decision, reason string) (*ApprovalRequest, 
 	return req, true
 }
 
-func (p *Proxy) forwardUpstream(ctx context.Context, rawReq []byte) ([]byte, int, bool, error) {
+func (p *Proxy) forwardUpstream(ctx context.Context, rawReq []byte, idempotencyKey string) ([]byte, int, bool, error) {
 	up := strings.TrimSpace(p.opts.Upstream)
 	if strings.HasPrefix(up, "http://") || strings.HasPrefix(up, "https://") {
 		if err := validateUpstreamHost(up, p.opts.AllowedUpstreamHosts, p.profile, p.offline); err != nil {
@@ -795,12 +1098,14 @@ func (p *Proxy) forwardUpstream(ctx context.Context, rawReq []byte) ([]byte, int
 		if p.upstreamAuthName != "" {
 			httpReq.Header.Set(p.upstreamAuthName, p.upstreamAuthValue)
 		}
+		if strings.TrimSpace(idempotencyKey) != "" {
+			httpReq.Header.Set("Idempotency-Key", strings.TrimSpace(idempotencyKey))
+		}
 		resp, err := p.client.Do(httpReq)
 		if err != nil {
 			if errors.Is(err, errRedirectBlocked) {
 				return nil, 502, false, errRedirectBlocked
 			}
-			// Network/timeout failure -> uncertain upstream execution outcome (TB-04)
 			return nil, 502, true, err
 		}
 		defer resp.Body.Close()
@@ -819,19 +1124,25 @@ func (p *Proxy) forwardUpstream(ctx context.Context, rawReq []byte) ([]byte, int
 	defer p.upMu.Unlock()
 	if p.upCmd == nil {
 		cmd := exec.Command("sh", "-c", up)
-		if p.offline {
-			// TB-02: Strip proxy env vars and mark air-gapped offline mode for child processes
-			filtered := make([]string, 0, len(os.Environ())+2)
-			for _, kv := range os.Environ() {
-				upper := strings.ToUpper(kv)
-				if strings.HasPrefix(upper, "HTTP_PROXY=") || strings.HasPrefix(upper, "HTTPS_PROXY=") || strings.HasPrefix(upper, "ALL_PROXY=") {
-					continue
-				}
-				filtered = append(filtered, kv)
+		// TB-12: Minimal explicit child environment — NEVER inherit parent secrets!
+		childEnv := make([]string, 0, len(minimalChildEnvKeys)+len(p.opts.StdioUpstreamEnv)+2)
+		for _, k := range minimalChildEnvKeys {
+			if v, ok := os.LookupEnv(k); ok {
+				childEnv = append(childEnv, k+"="+v)
 			}
-			filtered = append(filtered, "TWINBOX_OFFLINE=1", "NO_PROXY=*")
-			cmd.Env = filtered
 		}
+		for k, v := range p.opts.StdioUpstreamEnv {
+			upper := strings.ToUpper(k)
+			if strings.HasPrefix(upper, "TWINBOX_IDENTITY_") || strings.HasPrefix(upper, "TWINBOX_ADMIN_") {
+				continue
+			}
+			childEnv = append(childEnv, k+"="+v)
+		}
+		if p.offline {
+			childEnv = append(childEnv, "TWINBOX_OFFLINE=1", "NO_PROXY=*")
+		}
+		cmd.Env = childEnv
+
 		stdin, err := cmd.StdinPipe()
 		if err != nil {
 			return nil, 502, false, err
@@ -869,6 +1180,7 @@ func (p *Proxy) Handler() http.Handler {
 			"mode":                   "guard",
 			"runtime":                "go",
 			"profile":                p.profile,
+			"privacyProfile":         p.privacyProfile,
 			"offline":                p.offline,
 			"signedIdentityRequired": p.requireSignedIdentity,
 			"primaryTraceScrubbing":  p.traceScrubber != nil,
@@ -878,18 +1190,19 @@ func (p *Proxy) Handler() http.Handler {
 	mux.HandleFunc("/health", healthFn)
 	mux.HandleFunc("/api/v1/health", healthFn)
 
-	requireAdmin := func(w http.ResponseWriter, r *http.Request) bool {
-		if !p.isAdminAuthorized(r) {
+	requireAdmin := func(w http.ResponseWriter, r *http.Request) (bool, string) {
+		ok, opID := p.authenticateAdmin(r)
+		if !ok {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Unauthorized: admin/operator authentication required"})
-			return false
+			return false, ""
 		}
-		return true
+		return true, opID
 	}
 
 	mux.HandleFunc("/api/v1/traces", func(w http.ResponseWriter, r *http.Request) {
-		if !requireAdmin(w, r) {
+		if ok, _ := requireAdmin(w, r); !ok {
 			return
 		}
 		traces, _ := p.store.ListTraces(200, "")
@@ -897,12 +1210,62 @@ func (p *Proxy) Handler() http.Handler {
 		_ = json.NewEncoder(w).Encode(map[string]any{"traces": traces})
 	})
 
+	mux.HandleFunc("/api/v1/traces/verify", func(w http.ResponseWriter, r *http.Request) {
+		if ok, _ := requireAdmin(w, r); !ok {
+			return
+		}
+		res, err := p.VerifyTraceChain()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(res)
+	})
+
+	mux.HandleFunc("/api/v1/executions/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if ok, _ := requireAdmin(w, r); !ok {
+			return
+		}
+		trimmed := strings.TrimPrefix(r.URL.Path, "/api/v1/executions/")
+		key := strings.TrimSuffix(trimmed, "/reconcile")
+		var body struct {
+			Status   string `json:"status"`
+			Response any    `json:"response"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Status != "completed" && body.Status != "failed" {
+			http.Error(w, "status must be completed or failed", http.StatusBadRequest)
+			return
+		}
+		respJSON := ""
+		if body.Response != nil {
+			b, _ := json.Marshal(body.Response)
+			respJSON = string(b)
+		}
+		found, err := p.ReconcileExecution(key, body.Status, respJSON)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if !found {
+			http.Error(w, "execution key not found", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "executionKey": key, "status": body.Status})
+	})
+
 	mux.HandleFunc("/api/v1/tokens/revoke", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if !requireAdmin(w, r) {
+		if ok, _ := requireAdmin(w, r); !ok {
 			return
 		}
 		var body struct {
@@ -924,7 +1287,7 @@ func (p *Proxy) Handler() http.Handler {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if !requireAdmin(w, r) {
+		if ok, _ := requireAdmin(w, r); !ok {
 			return
 		}
 		res, err := p.PurgeExpired(time.Now().UTC())
@@ -969,7 +1332,7 @@ func (p *Proxy) Handler() http.Handler {
 	})
 
 	approvalsListFn := func(w http.ResponseWriter, r *http.Request) {
-		if !requireAdmin(w, r) {
+		if ok, _ := requireAdmin(w, r); !ok {
 			return
 		}
 		p.mu.Lock()
@@ -986,20 +1349,22 @@ func (p *Proxy) Handler() http.Handler {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if !requireAdmin(w, r) {
+		ok, opID := requireAdmin(w, r)
+		if !ok {
 			return
 		}
 		trimmed := strings.TrimPrefix(r.URL.Path, "/api/v1/approvals/")
 		trimmed = strings.TrimPrefix(trimmed, "/approvals/")
 		id := strings.TrimSuffix(trimmed, "/resolve")
 		var body struct {
-			Decision string `json:"decision"`
-			Reason   string `json:"reason"`
+			Decision      string `json:"decision"`
+			Reason        string `json:"reason"`
+			RequestDigest string `json:"requestDigest"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		req, ok := p.ResolveApproval(id, body.Decision, body.Reason)
-		if !ok {
-			http.Error(w, "approval not found", http.StatusNotFound)
+		req, resolved := p.ResolveApprovalWithOptions(id, body.Decision, body.Reason, opID, body.RequestDigest)
+		if !resolved {
+			http.Error(w, "approval not found, expired, or digest mismatch", http.StatusConflict)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -1023,8 +1388,8 @@ func (p *Proxy) ServeHTTP(ctx context.Context) error {
 		<-ctx.Done()
 		_ = srv.Close()
 	}()
-	fmt.Fprintf(os.Stderr, "[twinbox guard] Listening on http://127.0.0.1:%d/mcp (profile=%s, signedIdentity=%v, offline=%v) -> upstream %s\n",
-		p.opts.Port, p.profile, p.requireSignedIdentity, p.offline, p.opts.Upstream)
+	fmt.Fprintf(os.Stderr, "[twinbox guard] Listening on http://127.0.0.1:%d/mcp (profile=%s, privacy=%s, signedIdentity=%v, offline=%v) -> upstream %s\n",
+		p.opts.Port, p.profile, p.privacyProfile, p.requireSignedIdentity, p.offline, p.opts.Upstream)
 	err = srv.Serve(ln)
 	if err == http.ErrServerClosed {
 		return nil

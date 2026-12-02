@@ -16,7 +16,12 @@ import {
   type PurgeShadowResult,
 } from "../shadow/shadow-recorder.js";
 import type { JsonRpcRequest, JsonRpcResponse } from "../mcp/mcp-handler.js";
-import type { PolicyProfile, SwarmContext } from "../types.js";
+import type {
+  ApprovalSummary,
+  PolicyProfile,
+  RetentionCheckpoint,
+  SwarmContext,
+} from "../types.js";
 
 const DEFAULT_PROD_MCP_METHODS = [
   "initialize",
@@ -34,10 +39,16 @@ const POLICY_GATED_MCP_METHODS = new Set([
   "prompts/list",
 ]);
 
+const MINIMAL_CHILD_ENV_KEYS = ["PATH", "HOME", "TMPDIR", "LANG", "TZ", "NODE_ENV"];
+
+export type PrivacyProfile = "standard" | "strict";
+
 export interface McpGuardProxyOptions {
   policyPath?: string;
   policyYaml?: string;
   profile?: PolicyProfile;
+  /** Strict privacy profile prohibits raw traces, omits responses by default, and requires schema allowlists (TB-13). */
+  privacyProfile?: PrivacyProfile;
   upstream: string;
   port?: number;
   host?: string;
@@ -50,14 +61,18 @@ export interface McpGuardProxyOptions {
   shadowAllowFields?: string[];
   shadowOmitResponses?: boolean;
   shadowRetentionDays?: number;
-  /** Scrub primary SQLite traces, SSE events, and approval args (defaults to true in production). */
+  /** Scrub primary SQLite traces, SSE events, and approval args (mandatory in production & strict privacy). */
   scrubTraces?: boolean;
   /** Trace retention days for verifiable SQLite trace purges (default: 7). */
   traceRetentionDays?: number;
-  /** Shared HMAC-SHA256 secret (>= 16 chars) for verifying X-TwinBox-Identity-Token (mandatory in production). */
+  /** Shared HMAC-SHA256 secret (>= 16 chars) or comma-separated key ring for verifying X-TwinBox-Identity-Token. */
   identitySecret?: string;
+  /** Optional explicit array of rotated HMAC signing secrets (supports zero-downtime key rotation, TB-14). */
+  identitySecrets?: string[];
   /** When true (forced true in production), rejects unsigned/spoofed X-TwinBox-* headers. */
   requireSignedIdentity?: boolean;
+  /** When true, consumes every token jti once in SQLite across instances to block bearer replay (TB-14). */
+  requireSingleUseTokens?: boolean;
   /** Max allowed token lifetime in seconds when expiry is enforced (default: 3600). */
   identityMaxTtlSeconds?: number;
   /** Optional expected token issuer claim (iss). */
@@ -66,12 +81,16 @@ export interface McpGuardProxyOptions {
   identityAudience?: string;
   /** Optional operator/admin token protecting /api/v1/* management routes in production. */
   adminToken?: string;
+  /** Optional HMAC key used to sign SQLite audit retention checkpoints (defaults to primary identitySecret). */
+  checkpointSecret?: string;
   /** Host allowlist for HTTP upstreams (mandatory for HTTP upstreams in production). */
   allowedUpstreamHosts?: string[];
   /** Explicit allowlist of MCP JSON-RPC methods in production (defaults to safe baseline). */
   allowedMcpMethods?: string[];
   /** Optional upstream credential header injected ONLY by the guard proxy (format: "Name: Value"). */
   upstreamAuthHeader?: string;
+  /** Explicit minimal env vars passed to stdio upstream child process (never inherits parent secrets, TB-12). */
+  stdioUpstreamEnv?: Record<string, string>;
   /** When true (or TWINBOX_OFFLINE=1), enforces air-gapped mode: loopback/stdio only & zero cloud egress. */
   offline?: boolean;
 }
@@ -80,6 +99,24 @@ export interface GuardRequestMeta {
   identityToken?: string;
   idempotencyKey?: string;
   swarm?: SwarmContext;
+}
+
+function canonicalStableJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => canonicalStableJson(v)).join(",")}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalStableJson(obj[k])}`).join(",")}}`;
+}
+
+function sha256Hex(text: string): string {
+  return crypto.createHash("sha256").update(text, "utf-8").digest("hex");
 }
 
 function parseAuthHeader(raw?: string): [string, string] | undefined {
@@ -93,6 +130,53 @@ function parseAuthHeader(raw?: string): [string, string] | undefined {
 function isLoopbackHost(hostname: string): boolean {
   const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
   return h === "127.0.0.1" || h === "::1" || h === "localhost";
+}
+
+function resolvePrivacyProfile(explicit?: PrivacyProfile): PrivacyProfile {
+  if (explicit === "strict" || explicit === "standard") return explicit;
+  const env = (process.env.TWINBOX_PRIVACY_PROFILE ?? "").trim().toLowerCase();
+  return env === "strict" ? "strict" : "standard";
+}
+
+function buildApprovalSummary(
+  tool: string,
+  args: Record<string, unknown>,
+  principal: string,
+  workflowId: string,
+  scrubber: PrivacyScrubber,
+): ApprovalSummary {
+  const cleanStr = (v: unknown): string | undefined => {
+    if (typeof v !== "string" || !v.trim()) return undefined;
+    return scrubber.scrubString(v.trim()).text.slice(0, 120);
+  };
+  const recipient = cleanStr(args.recipient ?? args.to ?? args.charge ?? args.charge_id ?? args.user_id);
+  const destination = cleanStr(
+    args.destination ??
+      args.channel ??
+      args.uri ??
+      (args.owner && args.repo ? `${String(args.owner)}/${String(args.repo)}` : undefined),
+  );
+  const amtNum = args.amount !== undefined ? Number(args.amount) : undefined;
+  const amount = amtNum !== undefined && Number.isFinite(amtNum) ? amtNum : undefined;
+  const currency = cleanStr(args.currency) ?? (amount !== undefined ? "usd" : undefined);
+
+  let consequence = `Execute external tool "${tool}"`;
+  if (amount !== undefined) {
+    consequence = `Financial action "${tool}" for amount=${amount}${currency ? ` (${currency})` : ""}${recipient ? ` targeting ${recipient}` : ""}`;
+  } else if (destination) {
+    consequence = `Action "${tool}" targeting destination ${destination}`;
+  }
+
+  return {
+    action: tool,
+    ...(recipient ? { recipient } : {}),
+    ...(destination ? { destination } : {}),
+    ...(amount !== undefined ? { amount } : {}),
+    ...(currency ? { currency } : {}),
+    consequence,
+    principal: principal || "default",
+    workflowId: workflowId || "default",
+  };
 }
 
 function validateUpstreamHost(
@@ -110,14 +194,12 @@ function validateUpstreamHost(
   }
   const host = parsed.hostname.toLowerCase();
 
-  // TB-02: Air-gapped offline mode permits ONLY loopback HTTP upstreams (or stdio)
   if (offline && !isLoopbackHost(host)) {
     throw new Error(
       `Air-gapped offline mode blocks non-loopback HTTP upstream host "${host}" (only loopback or stdio permitted)`,
     );
   }
 
-  // TB-02: Production profile requires an explicit upstream host allowlist for HTTP upstreams
   const allowed = (allowlist ?? []).map((h) => h.trim().toLowerCase()).filter(Boolean);
   if (profile === "production" && allowed.length === 0) {
     throw new Error(
@@ -134,6 +216,7 @@ function validateUpstreamHost(
 interface UpstreamTransport {
   send(
     request: JsonRpcRequest,
+    idempotencyKey?: string,
   ): Promise<{
     response: JsonRpcResponse;
     httpStatus: number;
@@ -159,6 +242,7 @@ class HttpUpstreamTransport implements UpstreamTransport {
 
   async send(
     request: JsonRpcRequest,
+    idempotencyKey?: string,
   ): Promise<{
     response: JsonRpcResponse;
     httpStatus: number;
@@ -170,8 +254,11 @@ class HttpUpstreamTransport implements UpstreamTransport {
     if (this.authHeader) {
       headers[this.authHeader[0]] = this.authHeader[1];
     }
+    if (idempotencyKey && idempotencyKey.trim()) {
+      // TB-09: Forward upstream Idempotency-Key where supported
+      headers["Idempotency-Key"] = idempotencyKey.trim();
+    }
     try {
-      // TB-02: Never follow HTTP 3xx redirects automatically (prevents egress allowlist bypass)
       const res = await fetch(this.url, {
         method: "POST",
         headers,
@@ -220,7 +307,6 @@ class HttpUpstreamTransport implements UpstreamTransport {
         };
       }
     } catch (err) {
-      // Network/timeout errors have uncertain upstream execution outcome (TB-04)
       return {
         response: {
           jsonrpc: "2.0",
@@ -246,16 +332,28 @@ class StdioUpstreamTransport implements UpstreamTransport {
   private child: ChildProcessWithoutNullStreams;
   private pending = new Map<string, (res: JsonRpcResponse) => void>();
 
-  constructor(command: string, offline: boolean) {
-    const childEnv: NodeJS.ProcessEnv = { ...process.env };
+  constructor(command: string, offline: boolean, explicitEnv?: Record<string, string>) {
+    // TB-12: Construct a minimal explicit child environment — NEVER inherit parent secrets!
+    const childEnv: NodeJS.ProcessEnv = {};
+    for (const k of MINIMAL_CHILD_ENV_KEYS) {
+      if (process.env[k] !== undefined) {
+        childEnv[k] = process.env[k];
+      }
+    }
+    if (explicitEnv) {
+      for (const [k, v] of Object.entries(explicitEnv)) {
+        const upper = k.toUpperCase();
+        // Never allow accidental forwarding of guard signing/admin secrets
+        if (upper.startsWith("TWINBOX_IDENTITY_") || upper.startsWith("TWINBOX_ADMIN_")) {
+          continue;
+        }
+        childEnv[k] = v;
+      }
+    }
     if (offline) {
-      // TB-02: Strip proxy egress env vars and propagate air-gapped marker to child processes
       delete childEnv.HTTP_PROXY;
       delete childEnv.HTTPS_PROXY;
       delete childEnv.ALL_PROXY;
-      delete childEnv.http_proxy;
-      delete childEnv.https_proxy;
-      delete childEnv.all_proxy;
       childEnv.TWINBOX_OFFLINE = "1";
       childEnv.NO_PROXY = "*";
     }
@@ -331,44 +429,86 @@ export class McpGuardProxy {
   public readonly events: EventBus;
   public readonly approvals: ApprovalQueue;
   public readonly profile: PolicyProfile;
+  public readonly privacyProfile: PrivacyProfile;
   public readonly offline: boolean;
   private readonly upstream: UpstreamTransport;
   private readonly studioUrl?: string;
   private readonly approvalTimeoutMs: number;
   private readonly shadowRecorder?: ShadowRecorder;
   private readonly traceScrubber?: PrivacyScrubber;
+  private readonly summaryScrubber: PrivacyScrubber;
   private readonly omitTraceResponses: boolean;
   private readonly traceRetentionDays: number;
-  private readonly identitySecret: string;
+  private readonly identitySecretRing: string[];
   private readonly requireSignedIdentity: boolean;
+  private readonly requireSingleUseTokens: boolean;
   private readonly identityMaxTtlSeconds: number;
   private readonly identityIssuer?: string;
   private readonly identityAudience?: string;
   private readonly adminToken: string;
+  private readonly checkpointSecret?: string;
   private readonly allowedMcpMethods: Set<string>;
   private httpServer?: Server;
   public port = 0;
 
   constructor(private readonly options: McpGuardProxyOptions) {
     this.profile = resolvePolicyProfile(options.profile);
+    this.privacyProfile = resolvePrivacyProfile(options.privacyProfile);
     this.offline = Boolean(
       options.offline || process.env.TWINBOX_OFFLINE === "1" || process.env.TWINBOX_OFFLINE === "true",
     );
-    this.identitySecret = (options.identitySecret ?? process.env.TWINBOX_IDENTITY_SECRET ?? "").trim();
+
+    // TB-14: Build HMAC signing secret ring (supports comma-separated secrets or array for rotation)
+    const rawRing: string[] = [];
+    if (options.identitySecrets) {
+      rawRing.push(...options.identitySecrets);
+    }
+    const secretStr = (options.identitySecret ?? process.env.TWINBOX_IDENTITY_SECRET ?? "").trim();
+    if (secretStr) {
+      rawRing.push(...secretStr.split(","));
+    }
+    this.identitySecretRing = rawRing.map((s) => s.trim()).filter((s) => s.length >= 16);
+
     this.adminToken = (options.adminToken ?? process.env.TWINBOX_ADMIN_TOKEN ?? "").trim();
+    this.checkpointSecret =
+      (options.checkpointSecret ?? process.env.TWINBOX_CHECKPOINT_SECRET ?? "").trim() ||
+      this.identitySecretRing[0] ||
+      this.adminToken ||
+      undefined;
     this.identityMaxTtlSeconds = options.identityMaxTtlSeconds ?? 3600;
     this.identityIssuer = options.identityIssuer ?? process.env.TWINBOX_IDENTITY_ISSUER;
     this.identityAudience = options.identityAudience ?? process.env.TWINBOX_IDENTITY_AUDIENCE;
+    this.requireSingleUseTokens = Boolean(options.requireSingleUseTokens);
 
     // TB-01: Signed identity authentication is MANDATORY in production profile
     this.requireSignedIdentity =
       this.profile === "production"
         ? true
-        : Boolean(options.requireSignedIdentity || this.identitySecret.length > 0);
-    if (this.requireSignedIdentity && this.identitySecret.length < 16) {
+        : Boolean(options.requireSignedIdentity || this.identitySecretRing.length > 0);
+    if (this.requireSignedIdentity && this.identitySecretRing.length === 0) {
       throw new Error(
         "TwinBox guard requires a valid --identity-secret / TWINBOX_IDENTITY_SECRET (>= 16 chars) when production profile or signed identity is enabled (TB-01 fail-closed)",
       );
+    }
+
+    // TB-13: Strict privacy profile & non-overridable production trace scrubbing
+    if (this.profile === "production" && options.scrubTraces === false) {
+      throw new Error(
+        "Primary trace scrubbing cannot be disabled in production profile (TB-13 fail-closed)",
+      );
+    }
+    if (this.privacyProfile === "strict") {
+      if (options.scrubTraces === false) {
+        throw new Error("Strict privacy profile prohibits disabling trace scrubbing (TB-13)");
+      }
+      if (options.shadowOmitResponses === false) {
+        throw new Error("Strict privacy profile prohibits persisting response bodies (TB-13)");
+      }
+      if (!options.shadowAllowFields || options.shadowAllowFields.length === 0) {
+        throw new Error(
+          "Strict privacy profile requires explicit recursive --shadow-allow-fields schema allowlist (TB-13)",
+        );
+      }
     }
 
     const upstreamAuth = options.upstreamAuthHeader ?? process.env.TWINBOX_UPSTREAM_AUTH_HEADER;
@@ -390,20 +530,21 @@ export class McpGuardProxy {
     this.approvalTimeoutMs = options.approvalTimeoutMs ?? 15_000;
     this.traceRetentionDays = options.traceRetentionDays ?? options.shadowRetentionDays ?? 7;
 
-    // TB-03: Primary trace privacy scrubber enabled automatically in production (or opt-in via scrubTraces)
-    const scrubPrimary = options.scrubTraces ?? this.profile === "production";
+    const scrubPrimary =
+      this.privacyProfile === "strict" || (options.scrubTraces ?? this.profile === "production");
+    this.summaryScrubber = new PrivacyScrubber();
     if (scrubPrimary) {
       this.traceScrubber = new PrivacyScrubber(options.shadowAllowFields);
     }
-    this.omitTraceResponses = Boolean(options.shadowOmitResponses);
+    this.omitTraceResponses =
+      this.privacyProfile === "strict" ? true : Boolean(options.shadowOmitResponses);
 
     if (options.recordShadowPath) {
       this.shadowRecorder = new ShadowRecorder(options.recordShadowPath, {
         allowFields: options.shadowAllowFields,
-        omitResponses: options.shadowOmitResponses,
+        omitResponses: this.omitTraceResponses,
         retentionDays: options.shadowRetentionDays,
       });
-      // TB-07: Sweep already-expired shadow records on startup
       this.shadowRecorder.purgeExpired();
     }
 
@@ -440,7 +581,11 @@ export class McpGuardProxy {
         this.offline,
       );
     } else {
-      this.upstream = new StdioUpstreamTransport(options.upstream, this.offline);
+      this.upstream = new StdioUpstreamTransport(
+        options.upstream,
+        this.offline,
+        options.stdioUpstreamEnv,
+      );
     }
   }
 
@@ -448,11 +593,23 @@ export class McpGuardProxy {
     this.store.revokeToken(jti, reason);
   }
 
+  public reconcileExecution(
+    executionKey: string,
+    status: "completed" | "failed",
+    responseJson = "",
+  ): boolean {
+    return this.store.reconcileExecution(executionKey, status, responseJson);
+  }
+
   public purgeExpired(now = new Date()): {
-    traces: { removed: number; kept: number };
+    traces: { removed: number; kept: number; checkpoint?: RetentionCheckpoint };
     shadow?: PurgeShadowResult;
   } {
-    const traces = this.store.purgeExpiredTraces(this.traceRetentionDays, now.getTime());
+    const traces = this.store.purgeExpiredTraces(
+      this.traceRetentionDays,
+      now.getTime(),
+      this.checkpointSecret,
+    );
     const shadow = this.shadowRecorder ? this.shadowRecorder.purgeExpired(now) : undefined;
     return { traces, shadow };
   }
@@ -475,9 +632,9 @@ export class McpGuardProxy {
     return { safeArgs: sArgs, safeResponse: sResp };
   }
 
-  private isAdminAuthorized(c: Context): boolean {
+  private authenticateAdmin(c: Context): { ok: boolean; operatorId?: string } {
     if (this.profile !== "production" && !this.adminToken) {
-      return true;
+      return { ok: true, operatorId: "dev-operator" };
     }
     const headerToken = (
       c.req.header("x-twinbox-admin-token") ||
@@ -489,12 +646,13 @@ export class McpGuardProxy {
       const a = Buffer.from(headerToken, "utf-8");
       const b = Buffer.from(this.adminToken, "utf-8");
       if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
-        return true;
+        const approver = c.req.header("x-twinbox-approver")?.trim();
+        return { ok: true, operatorId: approver || "admin-token-operator" };
       }
     }
     const idTok = c.req.header("x-twinbox-identity-token") || c.req.header("authorization");
-    if (this.identitySecret && idTok) {
-      const res = verifyAgentIdentityToken(idTok, this.identitySecret, {
+    if (this.identitySecretRing.length > 0 && idTok) {
+      const res = verifyAgentIdentityToken(idTok, this.identitySecretRing, {
         requireExpiry: this.profile === "production",
         maxTtlSeconds: this.identityMaxTtlSeconds,
         expectedIssuer: this.identityIssuer,
@@ -502,10 +660,10 @@ export class McpGuardProxy {
         isRevoked: (jti) => this.store.isTokenRevoked(jti),
       });
       if (res.valid && res.claims && (res.claims.agentRole === "admin" || res.claims.agentRole === "operator")) {
-        return true;
+        return { ok: true, operatorId: `${res.claims.agentRole}:${res.claims.agentId}` };
       }
     }
-    return false;
+    return { ok: false };
   }
 
   public async handleJsonRpc(
@@ -521,15 +679,18 @@ export class McpGuardProxy {
       };
     }
 
-    // TB-01 & TB-05: Authenticate agent identity & token lifecycle BEFORE any method reaches upstream
+    // TB-01, TB-05 & TB-14: Authenticate agent identity, key ring, strict typed lifecycle, revocation & replay
     let verifiedSwarm: SwarmContext = meta?.swarm ?? {};
     if (this.requireSignedIdentity) {
-      const idRes = verifyAgentIdentityToken(meta?.identityToken, this.identitySecret, {
+      const idRes = verifyAgentIdentityToken(meta?.identityToken, this.identitySecretRing, {
         requireExpiry: this.profile === "production",
         maxTtlSeconds: this.identityMaxTtlSeconds,
         expectedIssuer: this.identityIssuer,
         expectedAudience: this.identityAudience,
         isRevoked: (jti) => this.store.isTokenRevoked(jti),
+        tryConsumeJti: this.requireSingleUseTokens
+          ? (jti, expMs) => this.store.tryConsumeTokenJti(jti, expMs)
+          : undefined,
       });
       if (!idRes.valid || !idRes.claims) {
         const errObj = {
@@ -641,8 +802,46 @@ export class McpGuardProxy {
       params.arguments && typeof params.arguments === "object"
         ? (params.arguments as Record<string, unknown>)
         : {};
-    const requestId =
-      (meta?.idempotencyKey ?? "").trim() || `grd_${crypto.randomBytes(8).toString("hex")}`;
+    const principal = verifiedSwarm.agentId || "default";
+    const rawIdemKey = (meta?.idempotencyKey ?? "").trim();
+    const requestId = rawIdemKey || `grd_${crypto.randomBytes(8).toString("hex")}`;
+    const canonicalPayloadDigest = sha256Hex(canonicalStableJson({ tool: toolName, args }));
+
+    // TB-09: Durable execution idempotency registry bound to principal, operation & canonical payload digest
+    let execKey = "";
+    if (rawIdemKey) {
+      execKey = rawIdemKey;
+      const claim = this.store.claimExecution(execKey, principal, toolName, canonicalPayloadDigest);
+      if (claim.action === "replay" && claim.responseJson) {
+        try {
+          const cached = JSON.parse(claim.responseJson) as JsonRpcResponse;
+          return { ...cached, id };
+        } catch {
+          // Fall through to conflict error if corrupted
+        }
+      }
+      if (claim.action === "conflict" || claim.action === "in_flight" || claim.action === "uncertain") {
+        const ruleId =
+          claim.action === "conflict"
+            ? "idempotency_key_conflict"
+            : claim.action === "in_flight"
+              ? "execution_in_flight"
+              : "execution_uncertain_pending_reconciliation";
+        const errObj = {
+          code: -32001,
+          message: `Execution idempotency guard (${ruleId}): ${claim.reason ?? claim.action}`,
+          data: { ruleId, executionKey: execKey, status: claim.action },
+        };
+        this.recordGuardTrace(toolName, args, errObj, 409, start, "deny", ruleId, errObj.message, verifiedSwarm);
+        return { jsonrpc: "2.0", id, error: errObj };
+      }
+    }
+
+    const releaseClaimAsFailed = (errObj: unknown) => {
+      if (execKey) {
+        this.store.completeExecution(execKey, "failed", JSON.stringify({ jsonrpc: "2.0", id, error: errObj }));
+      }
+    };
 
     let evalRes = this.policy.evaluate({
       tool: toolName,
@@ -671,6 +870,7 @@ export class McpGuardProxy {
           ...(evalRes.budget ? { budget: evalRes.budget } : {}),
         },
       };
+      releaseClaimAsFailed(errObj);
       this.recordGuardTrace(
         toolName,
         args,
@@ -686,13 +886,25 @@ export class McpGuardProxy {
     }
 
     if (evalRes.decision === "require_approval") {
-      // TB-03: Minimize args stored in approval queue when primary trace scrubbing is active
+      // TB-11: Action-bound approval with decision-critical summary, requestDigest, principal, policySha256 & expiry
       const safeApprovalArgs = this.minimizeForPrimaryTrace(args, null).safeArgs;
+      const summary = buildApprovalSummary(
+        toolName,
+        args,
+        principal,
+        verifiedSwarm.workflowId || "default",
+        this.summaryScrubber,
+      );
+      const policySha256 = sha256Hex(this.policy.getRawYaml());
       const { request, decisionPromise } = this.approvals.enqueue({
         sandboxId: this.store.sandboxId,
         tool: toolName,
         twin: "guard",
         args: safeApprovalArgs,
+        summary,
+        requestDigest: canonicalPayloadDigest,
+        principal,
+        policySha256,
         ruleId: evalRes.ruleId,
         message: evalRes.message,
         timeoutMs: this.approvalTimeoutMs,
@@ -704,6 +916,7 @@ export class McpGuardProxy {
           message: `Guardrail approval denied or timed out (${evalRes.ruleId}): ${request.reason ?? evalRes.message}`,
           data: { approvalId: request.id, ruleId: evalRes.ruleId, status: request.status },
         };
+        releaseClaimAsFailed(errObj);
         this.recordGuardTrace(
           toolName,
           args,
@@ -713,6 +926,39 @@ export class McpGuardProxy {
           "require_approval",
           evalRes.ruleId,
           request.reason ?? evalRes.message,
+          verifiedSwarm,
+        );
+        return { jsonrpc: "2.0", id, error: errObj };
+      }
+
+      // TB-11: Re-verify binding (digest, principal, policy version & expiry) before executing!
+      const currentPolicySha256 = sha256Hex(this.policy.getRawYaml());
+      const bindingErr =
+        request.requestDigest !== canonicalPayloadDigest
+          ? "Approval requestDigest mismatch"
+          : request.principal !== principal
+            ? "Approval principal mismatch"
+            : request.policySha256 !== currentPolicySha256
+              ? "Active policy changed after approval was created"
+              : request.expiresAt && Date.parse(request.expiresAt) <= Date.now()
+                ? "Approval expired before execution"
+                : "";
+      if (bindingErr) {
+        const errObj = {
+          code: -32001,
+          message: `Approval binding check failed: ${bindingErr}`,
+          data: { ruleId: "approval_binding_failed", approvalId: request.id },
+        };
+        releaseClaimAsFailed(errObj);
+        this.recordGuardTrace(
+          toolName,
+          args,
+          errObj,
+          403,
+          start,
+          "deny",
+          "approval_binding_failed",
+          errObj.message,
           verifiedSwarm,
         );
         return { jsonrpc: "2.0", id, error: errObj };
@@ -746,6 +992,7 @@ export class McpGuardProxy {
             ...(evalRes.budget ? { budget: evalRes.budget } : {}),
           },
         };
+        releaseClaimAsFailed(errObj);
         this.recordGuardTrace(
           toolName,
           args,
@@ -761,20 +1008,26 @@ export class McpGuardProxy {
       }
     }
 
-    // Forward allowed call upstream
-    const upstreamOut = await this.upstream.send(rpc);
+    // Forward allowed call upstream (passing Idempotency-Key where supported)
+    const upstreamOut = await this.upstream.send(rpc, rawIdemKey || undefined);
     const upstreamRes = upstreamOut.response;
 
-    // TB-04: Reconcile budget reservations on confirmed failures vs uncertain outcomes
+    // TB-04 & TB-09: Persist execution outcome & reconcile budget reservations
     const budgetKey = evalRes.budgetRequestKey || requestId;
     if (upstreamOut.uncertainOutcome) {
-      // Keep budget held as 'uncertain' so concurrent retries cannot double-spend
       this.policy.markBudgetUncertain(budgetKey);
-    } else if (
-      upstreamOut.confirmedFailure &&
-      this.policy.shouldReleaseBudgetOnUpstreamError(toolName)
-    ) {
-      this.policy.rollbackBudgetRequest(budgetKey);
+      if (execKey) {
+        this.store.completeExecution(execKey, "uncertain", JSON.stringify(upstreamRes));
+      }
+    } else if (upstreamOut.confirmedFailure) {
+      if (this.policy.shouldReleaseBudgetOnUpstreamError(toolName)) {
+        this.policy.rollbackBudgetRequest(budgetKey);
+      }
+      if (execKey) {
+        this.store.completeExecution(execKey, "failed", JSON.stringify(upstreamRes));
+      }
+    } else if (execKey) {
+      this.store.completeExecution(execKey, "completed", JSON.stringify(upstreamRes));
     }
 
     const status = upstreamOut.uncertainOutcome
@@ -807,7 +1060,6 @@ export class McpGuardProxy {
     message: string,
     swarm: SwarmContext,
   ): void {
-    // TB-03: Scrub primary trace payload BEFORE writing to SQLite or emitting over SSE!
     const { safeArgs, safeResponse } = this.minimizeForPrimaryTrace(args, response);
     const trace = this.store.insertTrace({
       run_id: "",
@@ -858,6 +1110,7 @@ export class McpGuardProxy {
         edition: "ts-node",
         mode: "guard-proxy",
         profile: this.profile,
+        privacyProfile: this.privacyProfile,
         offline: this.offline,
         signedIdentityRequired: this.requireSignedIdentity,
         primaryTraceScrubbing: Boolean(this.traceScrubber),
@@ -865,52 +1118,85 @@ export class McpGuardProxy {
       }),
     );
 
-    const requireAdmin = (c: Context) => {
-      if (!this.isAdminAuthorized(c)) {
-        return c.json({ ok: false, error: "Unauthorized: admin/operator authentication required" }, 401);
+    const requireAdmin = (c: Context): { denied?: Response; operatorId?: string } => {
+      const auth = this.authenticateAdmin(c);
+      if (!auth.ok) {
+        return {
+          denied: c.json({ ok: false, error: "Unauthorized: admin/operator authentication required" }, 401),
+        };
       }
-      return null;
+      return { operatorId: auth.operatorId };
     };
 
     app.get("/api/v1/policies", (c) => {
-      const denied = requireAdmin(c);
+      const { denied } = requireAdmin(c);
       if (denied) return denied;
       return c.json(this.policy.getConfig());
     });
 
     app.get("/api/v1/traces", (c) => {
-      const denied = requireAdmin(c);
+      const { denied } = requireAdmin(c);
       if (denied) return denied;
       const limit = Number(c.req.query("limit") ?? 200);
       return c.json({ traces: this.store.listTraces({ limit }) });
     });
 
+    app.get("/api/v1/traces/verify", (c) => {
+      const { denied } = requireAdmin(c);
+      if (denied) return denied;
+      return c.json(this.store.verifyTraceChain(this.checkpointSecret));
+    });
+
     app.get("/api/v1/approvals", (c) => {
-      const denied = requireAdmin(c);
+      const { denied } = requireAdmin(c);
       if (denied) return denied;
       return c.json({ approvals: this.approvals.list() });
     });
 
     app.post("/api/v1/approvals/:id/resolve", async (c) => {
-      const denied = requireAdmin(c);
+      const { denied, operatorId } = requireAdmin(c);
       if (denied) return denied;
       const id = c.req.param("id");
       const body = (await c.req.json().catch(() => ({}))) as {
         decision?: "approve" | "deny";
         approved?: boolean;
         reason?: string;
+        requestDigest?: string;
       };
       const decision =
         body.decision ?? (body.approved === true ? "approve" : "deny");
-      const resolved = this.approvals.resolve(id, decision, body.reason);
+      const resolved = this.approvals.resolve(id, decision, body.reason, {
+        approvedBy: operatorId,
+        expectedDigest: body.requestDigest,
+      });
       if (!resolved) {
-        return c.json({ ok: false, error: "Approval request not found" }, 404);
+        return c.json({ ok: false, error: "Approval request not found, expired, or digest mismatch" }, 409);
       }
       return c.json({ ok: true, approval: resolved });
     });
 
+    app.post("/api/v1/executions/:key/reconcile", async (c) => {
+      const { denied } = requireAdmin(c);
+      if (denied) return denied;
+      const key = c.req.param("key");
+      const body = (await c.req.json().catch(() => ({}))) as {
+        status?: "completed" | "failed";
+        response?: unknown;
+      };
+      if (body.status !== "completed" && body.status !== "failed") {
+        return c.json({ ok: false, error: "status must be 'completed' or 'failed'" }, 400);
+      }
+      const ok = this.reconcileExecution(
+        key,
+        body.status,
+        body.response !== undefined ? JSON.stringify(body.response) : "",
+      );
+      if (!ok) return c.json({ ok: false, error: "Execution key not found" }, 404);
+      return c.json({ ok: true, executionKey: key, status: body.status });
+    });
+
     app.post("/api/v1/tokens/revoke", async (c) => {
-      const denied = requireAdmin(c);
+      const { denied } = requireAdmin(c);
       if (denied) return denied;
       const body = (await c.req.json().catch(() => ({}))) as { jti?: string; reason?: string };
       if (!body.jti || !body.jti.trim()) {
@@ -921,7 +1207,7 @@ export class McpGuardProxy {
     });
 
     app.post("/api/v1/retention/purge", (c) => {
-      const denied = requireAdmin(c);
+      const { denied } = requireAdmin(c);
       if (denied) return denied;
       return c.json({ ok: true, ...this.purgeExpired() });
     });

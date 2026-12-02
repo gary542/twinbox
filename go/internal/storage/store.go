@@ -1,7 +1,9 @@
 package storage
 
 import (
+	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -213,6 +215,33 @@ CREATE TABLE IF NOT EXISTS revoked_tokens (
   revoked_at_ms INTEGER NOT NULL,
   reason TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS consumed_token_jtis (
+  jti TEXT PRIMARY KEY,
+  consumed_at_ms INTEGER NOT NULL,
+  expires_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS execution_registry (
+  execution_key TEXT PRIMARY KEY,
+  principal TEXT NOT NULL,
+  operation TEXT NOT NULL,
+  payload_digest TEXT NOT NULL,
+  status TEXT NOT NULL,
+  response_json TEXT NOT NULL DEFAULT '',
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS retention_checkpoints (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  purged_through_seq INTEGER NOT NULL,
+  last_purged_hash TEXT NOT NULL,
+  next_seq INTEGER NOT NULL,
+  purged_count INTEGER NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  sig_hmac TEXT NOT NULL
+);
 `
 
 // Trace represents a recorded HTTP, MCP, or GraphQL call trace.
@@ -241,13 +270,32 @@ type Trace struct {
 	WorkflowID     string `json:"workflow_id"`
 }
 
+// RetentionCheckpoint records an authenticated sequence boundary after a trace retention purge (TB-10).
+type RetentionCheckpoint struct {
+	ID               int64  `json:"id"`
+	PurgedThroughSeq int64  `json:"purged_through_seq"`
+	LastPurgedHash   string `json:"last_purged_hash"`
+	NextSeq          int64  `json:"next_seq"`
+	PurgedCount      int64  `json:"purged_count"`
+	CreatedAtMs      int64  `json:"created_at_ms"`
+	SigHMAC          string `json:"sig_hmac"`
+}
+
+// ExecutionClaimResult reports the atomic outcome of ClaimExecution (TB-09).
+type ExecutionClaimResult struct {
+	Action       string // execute | replay | conflict | in_flight | uncertain
+	ResponseJSON string
+	Reason       string
+}
+
 // TraceChainVerification reports the integrity of the SHA-256 hash-chained trace ledger.
 type TraceChainVerification struct {
-	Valid       bool   `json:"valid"`
-	Total       int    `json:"total"`
-	TipHash     string `json:"tipHash"`
-	BrokenAtSeq int64  `json:"brokenAtSeq,omitempty"`
-	Reason      string `json:"reason,omitempty"`
+	Valid       bool                 `json:"valid"`
+	Total       int                  `json:"total"`
+	TipHash     string               `json:"tipHash"`
+	Checkpoint  *RetentionCheckpoint `json:"checkpoint,omitempty"`
+	BrokenAtSeq int64                `json:"brokenAtSeq,omitempty"`
+	Reason      string               `json:"reason,omitempty"`
 }
 
 // RunRecord represents a recorded scenario run.
@@ -333,25 +381,43 @@ func (s *Store) TwinsDir() string {
 }
 
 func (s *Store) openDBLocked() error {
-	db, err := sql.Open("sqlite", s.DBPath())
+	dsn := s.DBPath() + "?_pragma=busy_timeout(5000)"
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return fmt.Errorf("open sqlite: %w", err)
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
+	execRetry := func(stmt string) error {
+		var lastErr error
+		for attempt := 0; attempt < 15; attempt++ {
+			if _, err := db.Exec(stmt); err == nil {
+				return nil
+			} else {
+				lastErr = err
+				lower := strings.ToLower(err.Error())
+				if !strings.Contains(lower, "locked") && !strings.Contains(lower, "busy") {
+					return err
+				}
+				time.Sleep(time.Duration(25+attempt*25) * time.Millisecond)
+			}
+		}
+		return lastErr
+	}
+
 	pragmas := []string{
-		"PRAGMA journal_mode=WAL;",
 		"PRAGMA busy_timeout=5000;",
+		"PRAGMA journal_mode=WAL;",
 		"PRAGMA synchronous=NORMAL;",
 	}
 	for _, p := range pragmas {
-		if _, err := db.Exec(p); err != nil {
+		if err := execRetry(p); err != nil {
 			_ = db.Close()
 			return fmt.Errorf("exec pragma %q: %w", p, err)
 		}
 	}
-	if _, err := db.Exec(schemaSQL); err != nil {
+	if err := execRetry(schemaSQL); err != nil {
 		_ = db.Close()
 		return fmt.Errorf("init schema: %w", err)
 	}
@@ -774,7 +840,12 @@ func (s *Store) RecordTrace(t *Trace) (int64, error) {
 		var prevHash string
 		err := tx.QueryRow(`SELECT entry_hash FROM traces ORDER BY seq DESC LIMIT 1`).Scan(&prevHash)
 		if err == sql.ErrNoRows || prevHash == "" {
-			prevHash = "GENESIS"
+			var ckptHash string
+			if cerr := tx.QueryRow(`SELECT last_purged_hash FROM retention_checkpoints ORDER BY id DESC LIMIT 1`).Scan(&ckptHash); cerr == nil && ckptHash != "" {
+				prevHash = ckptHash
+			} else {
+				prevHash = "GENESIS"
+			}
 		} else if err != nil {
 			return err
 		}
@@ -807,20 +878,101 @@ func (s *Store) RecordTrace(t *Trace) (int64, error) {
 	return seq, nil
 }
 
-// VerifyTraceChain validates the SHA-256 hash chain across all recorded traces.
-func (s *Store) VerifyTraceChain() (TraceChainVerification, error) {
+// ComputeCheckpointSig computes the HMAC-SHA256 (or SHA-256) authentication tag for a retention checkpoint.
+func ComputeCheckpointSig(c RetentionCheckpoint, secret string) string {
+	body := fmt.Sprintf("%d|%s|%d|%d|%d", c.PurgedThroughSeq, c.LastPurgedHash, c.NextSeq, c.PurgedCount, c.CreatedAtMs)
+	if strings.TrimSpace(secret) != "" {
+		mac := hmac.New(sha256.New, []byte(secret))
+		_, _ = mac.Write([]byte(body))
+		return "hmac-sha256:" + hex.EncodeToString(mac.Sum(nil))
+	}
+	sum := sha256.Sum256([]byte(body))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// VerifyTraceChain validates the SHA-256 hash chain across all retained traces and checkpoints.
+func (s *Store) VerifyTraceChain(checkpointSecret ...string) (TraceChainVerification, error) {
+	secret := ""
+	if len(checkpointSecret) > 0 {
+		secret = checkpointSecret[0]
+	}
+
+	var checkpoints []RetentionCheckpoint
+	err := s.WithDB(func(db *sql.DB) error {
+		rows, err := db.Query(`SELECT id, purged_through_seq, last_purged_hash, next_seq, purged_count, created_at_ms, sig_hmac FROM retention_checkpoints ORDER BY id ASC`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var c RetentionCheckpoint
+			if err := rows.Scan(&c.ID, &c.PurgedThroughSeq, &c.LastPurgedHash, &c.NextSeq, &c.PurgedCount, &c.CreatedAtMs, &c.SigHMAC); err != nil {
+				return err
+			}
+			checkpoints = append(checkpoints, c)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return TraceChainVerification{}, err
+	}
+
+	var latestCkpt *RetentionCheckpoint
+	for i := range checkpoints {
+		c := checkpoints[i]
+		if secret != "" && !strings.HasPrefix(c.SigHMAC, "hmac-sha256:") {
+			cp := c
+			return TraceChainVerification{
+				Valid:      false,
+				TipHash:    "GENESIS",
+				Checkpoint: &cp,
+				Reason:     fmt.Sprintf("Retention checkpoint #%d lacks a trusted HMAC signature", c.ID),
+			}, nil
+		}
+		if secret != "" || strings.HasPrefix(c.SigHMAC, "sha256:") {
+			expected := ComputeCheckpointSig(c, secret)
+			if subtle.ConstantTimeCompare([]byte(c.SigHMAC), []byte(expected)) != 1 {
+				cp := c
+				return TraceChainVerification{
+					Valid:      false,
+					TipHash:    "GENESIS",
+					Checkpoint: &cp,
+					Reason:     fmt.Sprintf("Retention checkpoint #%d signature verification failed (tamper detected)", c.ID),
+				}, nil
+			}
+		}
+		cp := c
+		latestCkpt = &cp
+	}
+
 	traces, err := s.ListTraces(100000, "")
 	if err != nil {
 		return TraceChainVerification{}, err
 	}
 	expectedPrev := "GENESIS"
-	tipHash := "GENESIS"
+	if latestCkpt != nil {
+		expectedPrev = latestCkpt.LastPurgedHash
+	}
+	tipHash := expectedPrev
+
+	if latestCkpt != nil && len(traces) > 0 && traces[0].Seq <= latestCkpt.PurgedThroughSeq {
+		return TraceChainVerification{
+			Valid:       false,
+			Total:       len(traces),
+			TipHash:     tipHash,
+			Checkpoint:  latestCkpt,
+			BrokenAtSeq: traces[0].Seq,
+			Reason:      fmt.Sprintf("Retained trace #%d violates checkpoint sequence boundary (%d)", traces[0].Seq, latestCkpt.PurgedThroughSeq),
+		}, nil
+	}
+
 	for _, row := range traces {
 		if row.EntryHash == "" {
 			return TraceChainVerification{
 				Valid:       false,
 				Total:       len(traces),
 				TipHash:     tipHash,
+				Checkpoint:  latestCkpt,
 				BrokenAtSeq: row.Seq,
 				Reason:      fmt.Sprintf("Trace #%d is missing entry_hash", row.Seq),
 			}, nil
@@ -830,6 +982,7 @@ func (s *Store) VerifyTraceChain() (TraceChainVerification, error) {
 				Valid:       false,
 				Total:       len(traces),
 				TipHash:     tipHash,
+				Checkpoint:  latestCkpt,
 				BrokenAtSeq: row.Seq,
 				Reason:      fmt.Sprintf("Trace #%d prev_hash mismatch", row.Seq),
 			}, nil
@@ -840,6 +993,7 @@ func (s *Store) VerifyTraceChain() (TraceChainVerification, error) {
 				Valid:       false,
 				Total:       len(traces),
 				TipHash:     tipHash,
+				Checkpoint:  latestCkpt,
 				BrokenAtSeq: row.Seq,
 				Reason:      fmt.Sprintf("Trace #%d content tampered (hash mismatch)", row.Seq),
 			}, nil
@@ -848,9 +1002,10 @@ func (s *Store) VerifyTraceChain() (TraceChainVerification, error) {
 		tipHash = row.EntryHash
 	}
 	return TraceChainVerification{
-		Valid:   true,
-		Total:   len(traces),
-		TipHash: tipHash,
+		Valid:      true,
+		Total:      len(traces),
+		TipHash:    tipHash,
+		Checkpoint: latestCkpt,
 	}, nil
 }
 
@@ -1239,28 +1394,242 @@ func (s *Store) IsTokenRevoked(jti string) bool {
 	return err == nil && found != ""
 }
 
-// PurgeExpiredTraces removes traces older than retentionDays and returns removed/kept counts (TB-07).
-func (s *Store) PurgeExpiredTraces(retentionDays float64, nowMs int64) (int64, int64, error) {
+// TryConsumeTokenJti atomically consumes a single-use token jti across instances (TB-14).
+func (s *Store) TryConsumeTokenJti(jti string, expiresAtMs, nowMs int64) (bool, error) {
+	clean := strings.TrimSpace(jti)
+	if clean == "" {
+		return false, nil
+	}
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return false, fmt.Errorf("storage database is closed")
+	}
+	if _, err := s.db.Exec("BEGIN IMMEDIATE;"); err != nil {
+		return false, err
+	}
+	_, _ = s.db.Exec("DELETE FROM consumed_token_jtis WHERE expires_at_ms <= ?", nowMs)
+	var existing string
+	err := s.db.QueryRow("SELECT jti FROM consumed_token_jtis WHERE jti = ? LIMIT 1", clean).Scan(&existing)
+	if err == nil {
+		_, _ = s.db.Exec("ROLLBACK;")
+		return false, nil
+	}
+	if err != sql.ErrNoRows {
+		_, _ = s.db.Exec("ROLLBACK;")
+		return false, err
+	}
+	if _, err := s.db.Exec("INSERT INTO consumed_token_jtis (jti, consumed_at_ms, expires_at_ms) VALUES (?, ?, ?)", clean, nowMs, expiresAtMs); err != nil {
+		_, _ = s.db.Exec("ROLLBACK;")
+		return false, err
+	}
+	if _, err := s.db.Exec("COMMIT;"); err != nil {
+		_, _ = s.db.Exec("ROLLBACK;")
+		return false, err
+	}
+	return true, nil
+}
+
+// ClaimExecution atomically claims an execution key or replays/rejects duplicates (TB-09).
+func (s *Store) ClaimExecution(executionKey, principal, operation, payloadDigest string, nowMs int64) (ExecutionClaimResult, error) {
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return ExecutionClaimResult{}, fmt.Errorf("storage database is closed")
+	}
+	if _, err := s.db.Exec("BEGIN IMMEDIATE;"); err != nil {
+		return ExecutionClaimResult{}, err
+	}
+	var exPrincipal, exOp, exDigest, exStatus, exResp string
+	err := s.db.QueryRow(
+		"SELECT principal, operation, payload_digest, status, response_json FROM execution_registry WHERE execution_key = ? LIMIT 1",
+		executionKey,
+	).Scan(&exPrincipal, &exOp, &exDigest, &exStatus, &exResp)
+
+	if err == sql.ErrNoRows {
+		if _, ierr := s.db.Exec(
+			"INSERT INTO execution_registry (execution_key, principal, operation, payload_digest, status, response_json, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, 'in_flight', '', ?, ?)",
+			executionKey, principal, operation, payloadDigest, nowMs, nowMs,
+		); ierr != nil {
+			_, _ = s.db.Exec("ROLLBACK;")
+			return ExecutionClaimResult{}, ierr
+		}
+		if _, cerr := s.db.Exec("COMMIT;"); cerr != nil {
+			_, _ = s.db.Exec("ROLLBACK;")
+			return ExecutionClaimResult{}, cerr
+		}
+		return ExecutionClaimResult{Action: "execute"}, nil
+	}
+	if err != nil {
+		_, _ = s.db.Exec("ROLLBACK;")
+		return ExecutionClaimResult{}, err
+	}
+
+	if exPrincipal != principal || exOp != operation || exDigest != payloadDigest {
+		_, _ = s.db.Exec("ROLLBACK;")
+		return ExecutionClaimResult{Action: "conflict", Reason: "Idempotency key reused with conflicting principal, operation, or payload digest"}, nil
+	}
+	switch exStatus {
+	case "completed":
+		_, _ = s.db.Exec("COMMIT;")
+		return ExecutionClaimResult{Action: "replay", ResponseJSON: exResp}, nil
+	case "in_flight":
+		_, _ = s.db.Exec("ROLLBACK;")
+		return ExecutionClaimResult{Action: "in_flight", Reason: "Duplicate request rejected while identical execution is already in flight"}, nil
+	case "uncertain":
+		_, _ = s.db.Exec("ROLLBACK;")
+		return ExecutionClaimResult{Action: "uncertain", Reason: "Previous execution outcome is uncertain; reconcile before retrying"}, nil
+	default:
+		// Confirmed failed execution -> reclaim atomically for retry
+		if _, uerr := s.db.Exec("UPDATE execution_registry SET status = 'in_flight', updated_at_ms = ? WHERE execution_key = ?", nowMs, executionKey); uerr != nil {
+			_, _ = s.db.Exec("ROLLBACK;")
+			return ExecutionClaimResult{}, uerr
+		}
+		if _, cerr := s.db.Exec("COMMIT;"); cerr != nil {
+			_, _ = s.db.Exec("ROLLBACK;")
+			return ExecutionClaimResult{}, cerr
+		}
+		return ExecutionClaimResult{Action: "execute"}, nil
+	}
+}
+
+// CompleteExecution persists the final execution status and response JSON (TB-09).
+func (s *Store) CompleteExecution(executionKey, status, responseJSON string, nowMs int64) error {
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return fmt.Errorf("storage database is closed")
+	}
+	_, err := s.db.Exec(
+		"UPDATE execution_registry SET status = ?, response_json = ?, updated_at_ms = ? WHERE execution_key = ?",
+		status, responseJSON, nowMs, executionKey,
+	)
+	return err
+}
+
+// ReconcileExecution allows an operator to mark an uncertain execution as completed or failed (TB-09).
+func (s *Store) ReconcileExecution(executionKey, status, responseJSON string, nowMs int64) (bool, error) {
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return false, fmt.Errorf("storage database is closed")
+	}
+	res, err := s.db.Exec(
+		"UPDATE execution_registry SET status = ?, response_json = ?, updated_at_ms = ? WHERE execution_key = ?",
+		status, responseJSON, nowMs, executionKey,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// PurgeExpiredTraces atomically purges contiguous expired traces and writes an authenticated retention checkpoint (TB-07 & TB-10).
+func (s *Store) PurgeExpiredTraces(retentionDays float64, nowMs int64, checkpointSecret ...string) (int64, int64, error) {
+	rem, kept, _, err := s.PurgeExpiredTracesWithCheckpoint(retentionDays, nowMs, checkpointSecret...)
+	return rem, kept, err
+}
+
+// PurgeExpiredTracesWithCheckpoint returns removed, kept, and the created RetentionCheckpoint (if any).
+func (s *Store) PurgeExpiredTracesWithCheckpoint(retentionDays float64, nowMs int64, checkpointSecret ...string) (int64, int64, *RetentionCheckpoint, error) {
 	if retentionDays < 0 {
 		retentionDays = 7
 	}
 	if nowMs <= 0 {
 		nowMs = time.Now().UnixMilli()
 	}
+	secret := ""
+	if len(checkpointSecret) > 0 {
+		secret = checkpointSecret[0]
+	}
 	cutoff := nowMs - int64(retentionDays*86400000)
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.db == nil {
-		return 0, 0, fmt.Errorf("storage database is closed")
+		return 0, 0, nil, fmt.Errorf("storage database is closed")
 	}
-	res, err := s.db.Exec("DELETE FROM traces WHERE timestamp_ms < ?", cutoff)
-	if err != nil {
-		return 0, 0, err
+	if _, err := s.db.Exec("BEGIN IMMEDIATE;"); err != nil {
+		return 0, 0, nil, err
 	}
-	removed, _ := res.RowsAffected()
+	rollback := func() { _, _ = s.db.Exec("ROLLBACK;") }
+
+	var firstKeptSeq int64
+	hasKept := s.db.QueryRow("SELECT seq FROM traces WHERE timestamp_ms >= ? ORDER BY seq ASC LIMIT 1", cutoff).Scan(&firstKeptSeq) == nil
+
+	var lastSeq int64
+	var lastHash string
+	var removed int64
+	hasExpired := false
+
+	if hasKept {
+		if err := s.db.QueryRow("SELECT seq, entry_hash FROM traces WHERE seq < ? ORDER BY seq DESC LIMIT 1", firstKeptSeq).Scan(&lastSeq, &lastHash); err == nil {
+			hasExpired = true
+			res, derr := s.db.Exec("DELETE FROM traces WHERE seq <= ?", lastSeq)
+			if derr != nil {
+				rollback()
+				return 0, 0, nil, derr
+			}
+			removed, _ = res.RowsAffected()
+		}
+	} else {
+		if err := s.db.QueryRow("SELECT seq, entry_hash FROM traces ORDER BY seq DESC LIMIT 1").Scan(&lastSeq, &lastHash); err == nil {
+			hasExpired = true
+			res, derr := s.db.Exec("DELETE FROM traces")
+			if derr != nil {
+				rollback()
+				return 0, 0, nil, derr
+			}
+			removed, _ = res.RowsAffected()
+		}
+	}
+
+	var ckpt *RetentionCheckpoint
+	if hasExpired && removed > 0 {
+		nextSeq := int64(0)
+		if hasKept {
+			nextSeq = firstKeptSeq
+		}
+		c := RetentionCheckpoint{
+			PurgedThroughSeq: lastSeq,
+			LastPurgedHash:   lastHash,
+			NextSeq:          nextSeq,
+			PurgedCount:      removed,
+			CreatedAtMs:      nowMs,
+		}
+		c.SigHMAC = ComputeCheckpointSig(c, secret)
+		ins, ierr := s.db.Exec(
+			"INSERT INTO retention_checkpoints (purged_through_seq, last_purged_hash, next_seq, purged_count, created_at_ms, sig_hmac) VALUES (?, ?, ?, ?, ?, ?)",
+			c.PurgedThroughSeq, c.LastPurgedHash, c.NextSeq, c.PurgedCount, c.CreatedAtMs, c.SigHMAC,
+		)
+		if ierr != nil {
+			rollback()
+			return 0, 0, nil, ierr
+		}
+		c.ID, _ = ins.LastInsertId()
+		ckpt = &c
+	}
+
 	var kept int64
 	_ = s.db.QueryRow("SELECT COUNT(*) FROM traces").Scan(&kept)
-	return removed, kept, nil
+	if _, cerr := s.db.Exec("COMMIT;"); cerr != nil {
+		rollback()
+		return 0, 0, nil, cerr
+	}
+	return removed, kept, ckpt, nil
 }
 
 func copyFile(src, dst string) error {

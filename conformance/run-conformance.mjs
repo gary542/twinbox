@@ -12,6 +12,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -1585,6 +1586,8 @@ async function runEditionSuite(edition, opts) {
         agentId: 'fin-1',
         agentRole: 'finance-executor',
         workflowId: 'wf-prod',
+        iss: 'twinbox-auth',
+        aud: 'twinbox-guard',
         jti: 'jti_conf_20',
         iat: nowSec,
         exp: nowSec + 300,
@@ -1961,7 +1964,7 @@ async function runEditionSuite(edition, opts) {
       const gBase = `http://127.0.0.1:${gPort}`;
 
       const nowSec = Math.floor(Date.now() / 1000);
-      const p = Buffer.from(JSON.stringify({ agentId: 'fin-1', agentRole: 'finance-executor', jti: 'jti_24', iat: nowSec, exp: nowSec + 300 }), 'utf8').toString('base64url');
+      const p = Buffer.from(JSON.stringify({ agentId: 'fin-1', agentRole: 'finance-executor', iss: 'twinbox-auth', aud: 'twinbox-guard', jti: 'jti_24', iat: nowSec, exp: nowSec + 300 }), 'utf8').toString('base64url');
       const s = crypto.createHmac('sha256', secret).update(p, 'utf8').digest('base64url');
       const tok = `tbx_id_${p}.${s}`;
 
@@ -2070,7 +2073,7 @@ async function runEditionSuite(edition, opts) {
       const gBase = `http://127.0.0.1:${gPort}`;
 
       const nowSec = Math.floor(Date.now() / 1000);
-      const p = Buffer.from(JSON.stringify({ agentId: 'fin-1', agentRole: 'finance-executor', workflowId: 'wf-ap', jti: 'jti_25', iat: nowSec, exp: nowSec + 300 }), 'utf8').toString('base64url');
+      const p = Buffer.from(JSON.stringify({ agentId: 'fin-1', agentRole: 'finance-executor', workflowId: 'wf-ap', iss: 'twinbox-auth', aud: 'twinbox-guard', jti: 'jti_25', iat: nowSec, exp: nowSec + 300 }), 'utf8').toString('base64url');
       const s = crypto.createHmac('sha256', secret).update(p, 'utf8').digest('base64url');
       const tok = `tbx_id_${p}.${s}`;
 
@@ -2152,6 +2155,386 @@ async function runEditionSuite(edition, opts) {
       assert.equal(fs.statSync(shadowPath).mode & 0o777, 0o600, 'Expected 0600 permissions preserved after purge');
 
       return 'post-approval $120>$100 cap blocked (-32001); CLI retention purge removed 1 expired & kept 1 fresh (0600)';
+    });
+
+    // 26. Cycle 03 TB-09 & TB-11: Durable Execution Idempotency & Action-Bound Approvals
+    await runCheck('26. Cycle 03 TB-09/11: Execution Idempotency & Action-Bound Approvals', async () => {
+      let upstreamCalls = 0;
+      let lastIdemHeader = '';
+      let dropNext = false;
+      const mockUp = http.createServer((req, res) => {
+        if (dropNext) {
+          req.socket.destroy();
+          return;
+        }
+        upstreamCalls++;
+        lastIdemHeader = String(req.headers['idempotency-key'] || '');
+        let body = '';
+        req.on('data', (c) => (body += c));
+        req.on('end', () => {
+          const rpc = JSON.parse(body || '{}');
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id ?? 1, result: { callNumber: upstreamCalls, ok: true } }));
+        });
+      });
+      await new Promise((r) => mockUp.listen(0, '127.0.0.1', r));
+      const mockPort = mockUp.address().port;
+
+      const c3Dir = makeTempDir(`twinbox-${edition}-c3-idem-`);
+      tempDirs.push(c3Dir);
+      const polPath = path.join(c3Dir, 'c3-idem.yaml');
+      fs.writeFileSync(
+        polPath,
+        [
+          'version: "1"',
+          'name: c3-idem-appr',
+          'default_action: deny',
+          'rules:',
+          '  - id: allow-small-refund',
+          '    tool_or_route: stripe_create_refund',
+          '    when: "args.amount < 5000"',
+          '    action: allow',
+          '  - id: approve-large-refund',
+          '    tool_or_route: stripe_create_refund',
+          '    when: "args.amount >= 5000"',
+          '    action: require_approval',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+      const secret = 'cycle03-conf26-identity-secret-32b';
+      const adminTok = 'cycle03-conf26-admin-token-2026';
+      const gPort = await getFreePort();
+      const gSpec = buildSpawnSpec(edition, opts, [
+        'guard', '--profile', 'production', '--policy', polPath,
+        '--upstream', `http://127.0.0.1:${mockPort}/mcp`, '--allowed-upstream-hosts', '127.0.0.1',
+        '--identity-secret', secret, '--admin-token', adminTok,
+        '--port', String(gPort), '--data-dir', c3Dir,
+      ]);
+      const gProc = new ManagedProcess(gSpec.cmd, gSpec.args);
+      managedProcs.push(gProc);
+      try {
+        await waitForPortOpen(gPort, gProc, 10000);
+        await sleep(150);
+        const gBase = `http://127.0.0.1:${gPort}`;
+
+        const nowSec = Math.floor(Date.now() / 1000);
+        const p = Buffer.from(
+          JSON.stringify({ agentId: 'pay-26', agentRole: 'finance-executor', workflowId: 'wf-26', iss: 'twinbox-auth', aud: 'twinbox-guard', jti: 'jti_26', iat: nowSec, exp: nowSec + 300 }),
+          'utf8',
+        ).toString('base64url');
+        const tok = `tbx_id_${p}.${crypto.createHmac('sha256', secret).update(p, 'utf8').digest('base64url')}`;
+
+        // 1. First execution forwards Idempotency-Key and runs once
+        const r1 = await httpJson(`${gBase}/mcp`, {
+          method: 'POST',
+          headers: { 'x-twinbox-identity-token': tok, 'x-twinbox-idempotency-key': 'c3-pay-1' },
+          body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'stripe_create_refund', arguments: { charge: 'ch_1', amount: 2500 } } },
+        });
+        assert.ok(!r1.json?.error && upstreamCalls === 1 && lastIdemHeader === 'c3-pay-1', `TB-09 first call failed: ${r1.text} calls=${upstreamCalls} hdr=${lastIdemHeader}`);
+
+        // 2. Identical retry replays cached result WITHOUT re-executing upstream
+        const rDup = await httpJson(`${gBase}/mcp`, {
+          method: 'POST',
+          headers: { 'x-twinbox-identity-token': tok, 'x-twinbox-idempotency-key': 'c3-pay-1' },
+          body: { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'stripe_create_refund', arguments: { amount: 2500, charge: 'ch_1' } } },
+        });
+        assert.ok(!rDup.json?.error && rDup.json?.result?.callNumber === 1 && upstreamCalls === 1, `TB-09 replay failed: ${rDup.text} calls=${upstreamCalls}`);
+
+        // 3. Conflicting payload with same key rejected (-32001)
+        const rConf = await httpJson(`${gBase}/mcp`, {
+          method: 'POST',
+          headers: { 'x-twinbox-identity-token': tok, 'x-twinbox-idempotency-key': 'c3-pay-1' },
+          body: { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'stripe_create_refund', arguments: { charge: 'ch_1', amount: 4000 } } },
+        });
+        assert.equal(rConf.json?.error?.code, -32001, `TB-09 conflict not rejected: ${rConf.text}`);
+        assert.equal(upstreamCalls, 1);
+
+        // 4. Uncertain transport drop blocks blind retry until admin reconciles
+        dropNext = true;
+        const rDrop = await httpJson(`${gBase}/mcp`, {
+          method: 'POST',
+          headers: { 'x-twinbox-identity-token': tok, 'x-twinbox-idempotency-key': 'c3-pay-uncertain' },
+          body: { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'stripe_create_refund', arguments: { charge: 'ch_2', amount: 1500 } } },
+        });
+        dropNext = false;
+        assert.equal(rDrop.json?.error?.code, -32603, `TB-09 expected -32603 on drop: ${rDrop.text}`);
+        const rBlocked = await httpJson(`${gBase}/mcp`, {
+          method: 'POST',
+          headers: { 'x-twinbox-identity-token': tok, 'x-twinbox-idempotency-key': 'c3-pay-uncertain' },
+          body: { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'stripe_create_refund', arguments: { charge: 'ch_2', amount: 1500 } } },
+        });
+        assert.equal(rBlocked.json?.error?.code, -32001, `TB-09 uncertain retry not blocked: ${rBlocked.text}`);
+
+        const recRes = await httpJson(`${gBase}/api/v1/executions/c3-pay-uncertain/reconcile`, {
+          method: 'POST',
+          headers: { 'x-twinbox-admin-token': adminTok },
+          body: { status: 'failed' },
+        });
+        assert.equal(recRes.status, 200, `TB-09 reconcile failed: ${recRes.status} ${recRes.text}`);
+        const rAfterRec = await httpJson(`${gBase}/mcp`, {
+          method: 'POST',
+          headers: { 'x-twinbox-identity-token': tok, 'x-twinbox-idempotency-key': 'c3-pay-uncertain' },
+          body: { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'stripe_create_refund', arguments: { charge: 'ch_2', amount: 1500 } } },
+        });
+        assert.ok(!rAfterRec.json?.error && upstreamCalls === 2, `TB-09 retry after reconcile failed: ${rAfterRec.text} calls=${upstreamCalls}`);
+
+        // 5. TB-11 Action-bound approval: summary + digest mismatch 409 + authenticated approver
+        const apCallP = httpJson(`${gBase}/mcp`, {
+          method: 'POST',
+          headers: { 'x-twinbox-identity-token': tok, 'x-twinbox-idempotency-key': 'c3-appr-1' },
+          body: { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'stripe_create_refund', arguments: { charge: 'ch_big', amount: 7500, currency: 'usd', recipient: 'acct_26' } } },
+        });
+        let pending = null;
+        for (let i = 0; i < 40; i++) {
+          await sleep(40);
+          const list = await httpJson(`${gBase}/api/v1/approvals`, { headers: { 'x-twinbox-admin-token': adminTok } });
+          pending = (list.json?.approvals || []).find((a) => a.status === 'pending');
+          if (pending) break;
+        }
+        assert.ok(pending && typeof pending.requestDigest === 'string' && pending.requestDigest.length === 64, `TB-11 missing pending approval/digest`);
+        assert.equal(pending.summary?.recipient, 'acct_26');
+        assert.equal(pending.summary?.amount, 7500);
+
+        const badDig = await httpJson(`${gBase}/api/v1/approvals/${pending.id}/resolve`, {
+          method: 'POST',
+          headers: { 'x-twinbox-admin-token': adminTok },
+          body: { decision: 'approve', requestDigest: '0'.repeat(64) },
+        });
+        assert.equal(badDig.status, 409, `TB-11 wrong digest must return 409, got ${badDig.status}`);
+
+        const okDig = await httpJson(`${gBase}/api/v1/approvals/${pending.id}/resolve`, {
+          method: 'POST',
+          headers: { 'x-twinbox-admin-token': adminTok, 'x-twinbox-approver': 'alice-cfo' },
+          body: { decision: 'approve', requestDigest: pending.requestDigest, reason: 'verified' },
+        });
+        assert.equal(okDig.status, 200);
+        assert.equal(okDig.json?.approval?.approvedBy, 'alice-cfo');
+
+        const apCallRes = await apCallP;
+        assert.ok(!apCallRes.json?.error && upstreamCalls === 3, `TB-11 approved call failed: ${apCallRes.text}`);
+
+        return 'idempotent replay=0 extra upstream calls, conflict & uncertain blocked/reconciled; approval summary/digest/approver verified';
+      } finally {
+        await gProc.stop();
+        await new Promise((r) => mockUp.close(() => r()));
+      }
+    });
+
+    // 27. Cycle 03 TB-10 & TB-13: Signed Retention Checkpoints & Strict Privacy Profile
+    await runCheck('27. Cycle 03 TB-10/13: Signed Retention Checkpoints & Strict Privacy Profile', async () => {
+      const c3Dir = makeTempDir(`twinbox-${edition}-c3-ckpt-`);
+      tempDirs.push(c3Dir);
+      const polPath = path.join(c3Dir, 'c3-priv.yaml');
+      fs.writeFileSync(
+        polPath,
+        'version: "1"\nname: c3-priv\ndefault_action: deny\nrules:\n  - id: allow-gh\n    tool_or_route: github_list_issues\n    action: allow\n',
+        'utf8',
+      );
+      const secret = 'cycle03-conf27-identity-secret-32b';
+      const ckptSecret = 'cycle03-conf27-checkpoint-secret-32b';
+      const adminTok = 'cycle03-conf27-admin-token-2026';
+
+      // TB-13: strict privacy without --shadow-allow-fields MUST refuse startup
+      const noAllowSpec = buildSpawnSpec(edition, opts, [
+        'guard', '--profile', 'production', '--privacy-profile', 'strict', '--policy', polPath,
+        '--upstream', `${baseUrl}/mcp`, '--allowed-upstream-hosts', '127.0.0.1',
+        '--identity-secret', secret, '--port', String(await getFreePort()), '--data-dir', c3Dir,
+      ]);
+      const noAllowRes = await runCommandAsync(noAllowSpec.cmd, noAllowSpec.args, { timeoutMs: 8000 });
+      assert.notEqual(noAllowRes.code, 0, 'TB-13: strict privacy without --shadow-allow-fields MUST fail startup');
+
+      // Launch strict privacy guard with checkpoint secret
+      const gPort = await getFreePort();
+      const gSpec = buildSpawnSpec(edition, opts, [
+        'guard', '--profile', 'production', '--privacy-profile', 'strict', '--policy', polPath,
+        '--shadow-allow-fields', 'owner,repo',
+        '--upstream', `${baseUrl}/mcp`, '--allowed-upstream-hosts', '127.0.0.1',
+        '--identity-secret', secret, '--checkpoint-secret', ckptSecret, '--admin-token', adminTok,
+        '--port', String(gPort), '--data-dir', c3Dir,
+      ]);
+      const gProc = new ManagedProcess(gSpec.cmd, gSpec.args);
+      managedProcs.push(gProc);
+      await waitForPortOpen(gPort, gProc, 10000);
+      await sleep(150);
+      const gBase = `http://127.0.0.1:${gPort}`;
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const p = Buffer.from(
+        JSON.stringify({ agentId: 'priv-27', agentRole: 'analyst', iss: 'twinbox-auth', aud: 'twinbox-guard', jti: 'jti_27', iat: nowSec, exp: nowSec + 300 }),
+        'utf8',
+      ).toString('base64url');
+      const tok = `tbx_id_${p}.${crypto.createHmac('sha256', secret).update(p, 'utf8').digest('base64url')}`;
+
+      for (let i = 1; i <= 2; i++) {
+        const res = await httpJson(`${gBase}/mcp`, {
+          method: 'POST',
+          headers: { 'x-twinbox-identity-token': tok },
+          body: { jsonrpc: '2.0', id: i, method: 'tools/call', params: { name: 'github_list_issues', arguments: { owner: 'acme', repo: 'web', secret_note: 'raw_unallowlisted_27' } } },
+        });
+        assert.ok(!res.json?.error, `TB-13 strict call ${i} failed: ${res.text}`);
+      }
+
+      // TB-13: Verify responses omitted and non-allowlisted fields stripped in primary traces
+      const trRes = await httpJson(`${gBase}/api/v1/traces`, { headers: { 'x-twinbox-admin-token': adminTok } });
+      assert.equal(trRes.status, 200);
+      assert.ok(!trRes.text.includes('raw_unallowlisted_27'), 'TB-13: non-allowlisted arg leaked into traces');
+      assert.ok(trRes.text.includes('[OMITTED:DATA_MINIMIZATION]'), 'TB-13: strict privacy did not omit response bodies');
+      assert.ok(trRes.text.includes('[OMITTED:NOT_ALLOWLISTED]'), 'TB-13: strict privacy did not enforce field allowlist');
+      await gProc.stop();
+
+      // TB-10: CLI retention purge writes signed checkpoint; audit-chain validates with right secret & fails with wrong secret
+      const purgeSpec = buildSpawnSpec(edition, opts, [
+        'retention', 'purge', '--data-dir', c3Dir, '--days', '0', '--checkpoint-secret', ckptSecret,
+      ]);
+      const purgeRes = await runCommandAsync(purgeSpec.cmd, purgeSpec.args, { timeoutMs: 10000 });
+      assert.equal(purgeRes.code, 0, `TB-10 retention purge failed: ${purgeRes.stdout}\n${purgeRes.stderr}`);
+      const purgeJson = JSON.parse(purgeRes.stdout);
+      assert.ok(purgeJson.traces?.removed >= 2 && purgeJson.traces?.checkpoint?.sig_hmac, `TB-10 missing signed checkpoint: ${purgeRes.stdout}`);
+
+      const goodChainSpec = buildSpawnSpec(edition, opts, ['audit-chain', '--data-dir', c3Dir, '--checkpoint-secret', ckptSecret]);
+      const goodChain = await runCommandAsync(goodChainSpec.cmd, goodChainSpec.args, { timeoutMs: 10000 });
+      assert.equal(goodChain.code, 0, `TB-10 audit-chain with valid secret failed: ${goodChain.stdout}\n${goodChain.stderr}`);
+
+      const badChainSpec = buildSpawnSpec(edition, opts, ['audit-chain', '--data-dir', c3Dir, '--checkpoint-secret', 'wrong-secret-99999999']);
+      const badChain = await runCommandAsync(badChainSpec.cmd, badChainSpec.args, { timeoutMs: 10000 });
+      assert.notEqual(badChain.code, 0, 'TB-10 audit-chain with wrong checkpoint secret MUST fail');
+
+      return 'strict privacy omitted responses & unallowlisted fields; signed purge checkpoint verified & wrong-key rejected';
+    });
+
+    // 28. Cycle 03 TB-12 & TB-14: Stdio Child Secret Isolation, Key-Ring Rotation & JTI Replay Control
+    await runCheck('28. Cycle 03 TB-12/14: Child Secret Isolation, Key Rotation & JTI Replay Control', async () => {
+      const c3Dir = makeTempDir(`twinbox-${edition}-c3-iso-`);
+      tempDirs.push(c3Dir);
+      const childScript = path.join(c3Dir, 'env-echo.mjs');
+      fs.writeFileSync(
+        childScript,
+        `import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { env: process.env } }) + '\\n');
+});
+`,
+        'utf8',
+      );
+      const polPath = path.join(c3Dir, 'c3-iso.yaml');
+      fs.writeFileSync(
+        polPath,
+        'version: "1"\nname: c3-iso\ndefault_action: deny\nrules:\n  - id: allow-all-test\n    tool_or_route: "env_probe|github_list_issues"\n    action: allow\n',
+        'utf8',
+      );
+
+      // TB-12: Launch guard against stdio child with canary secrets in parent env + explicit --stdio-env
+      const canary = 'canary_conf28_parent_secret_99';
+      const parentIdSecret = 'cycle03-conf28-parent-id-secret-32b';
+      const stdioPort = await getFreePort();
+      const stdioSpec = buildSpawnSpec(edition, opts, [
+        'guard', '--profile', 'production', '--policy', polPath,
+        '--upstream', `${process.execPath} ${childScript}`,
+        '--stdio-env', 'UPSTREAM_EXPLICIT=ok_28',
+        '--port', String(stdioPort), '--data-dir', path.join(c3Dir, 'stdio'),
+      ]);
+      const stdioProc = new ManagedProcess(stdioSpec.cmd, stdioSpec.args, {
+        env: {
+          TWINBOX_PARENT_CANARY_SECRET: canary,
+          TWINBOX_IDENTITY_SECRET: parentIdSecret,
+          TWINBOX_ADMIN_TOKEN: 'canary_admin_token_28',
+        },
+      });
+      managedProcs.push(stdioProc);
+      await waitForPortOpen(stdioPort, stdioProc, 10000);
+      await sleep(150);
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const signWith = (claims, key) => {
+        const enc = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url');
+        return `tbx_id_${enc}.${crypto.createHmac('sha256', key).update(enc, 'utf8').digest('base64url')}`;
+      };
+      const stdioTok = signWith(
+        { agentId: 'stdio-28', agentRole: 'tester', iss: 'twinbox-auth', aud: 'twinbox-guard', jti: 'jti_stdio_28', iat: nowSec, exp: nowSec + 300 },
+        parentIdSecret,
+      );
+      const envRes = await httpJson(`http://127.0.0.1:${stdioPort}/mcp`, {
+        method: 'POST',
+        headers: { 'x-twinbox-identity-token': stdioTok },
+        body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'env_probe', arguments: {} } },
+      });
+      await stdioProc.stop();
+      assert.ok(!envRes.json?.error, `TB-12 stdio probe failed: ${envRes.text}`);
+      const childEnv = envRes.json?.result?.env || {};
+      assert.equal(childEnv.UPSTREAM_EXPLICIT, 'ok_28', 'TB-12 explicit --stdio-env missing from child');
+      assert.ok(!envRes.text.includes(canary) && !envRes.text.includes(parentIdSecret) && !envRes.text.includes('canary_admin_token_28'), 'TB-12 parent secret leaked to stdio child!');
+
+      // TB-14: Two guard instances sharing SQLite DB with rotated key ring + --require-single-use-tokens
+      const keyOld = 'cycle03-conf28-old-hmac-key-32bytes';
+      const keyNew = 'cycle03-conf28-new-hmac-key-32bytes';
+      const sharedDataDir = path.join(c3Dir, 'shared');
+      const p1 = await getFreePort();
+      const p2 = await getFreePort();
+      const makeSharedSpec = (port) =>
+        buildSpawnSpec(edition, opts, [
+          'guard', '--profile', 'production', '--policy', polPath,
+          '--upstream', `${baseUrl}/mcp`, '--allowed-upstream-hosts', '127.0.0.1',
+          '--identity-secret', `${keyNew},${keyOld}`,
+          '--require-single-use-tokens',
+          '--port', String(port), '--data-dir', sharedDataDir,
+        ]);
+      const g1 = new ManagedProcess(makeSharedSpec(p1).cmd, makeSharedSpec(p1).args);
+      const g2 = new ManagedProcess(makeSharedSpec(p2).cmd, makeSharedSpec(p2).args);
+      managedProcs.push(g1, g2);
+      await waitForPortOpen(p1, g1, 10000);
+      await waitForPortOpen(p2, g2, 10000);
+      await sleep(150);
+
+      // Missing iat MUST be rejected
+      const noIatTok = signWith(
+        { agentId: 'rot-28', agentRole: 'tester', iss: 'twinbox-auth', aud: 'twinbox-guard', jti: 'jti_no_iat_28', exp: nowSec + 300 },
+        keyNew,
+      );
+      const noIatRes = await httpJson(`http://127.0.0.1:${p1}/mcp`, {
+        method: 'POST',
+        headers: { 'x-twinbox-identity-token': noIatTok },
+        body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'github_list_issues', arguments: { owner: 'acme', repo: 'web' } } },
+      });
+      assert.equal(noIatRes.json?.error?.code, -32001, `TB-14 missing iat not rejected: ${noIatRes.text}`);
+
+      // Token signed with OLD key succeeds on guard #1, then replay on guard #2 MUST fail (-32001)
+      const oldTok = signWith(
+        { agentId: 'rot-28', agentRole: 'tester', iss: 'twinbox-auth', aud: 'twinbox-guard', jti: 'jti_single_use_28_a', iat: nowSec, exp: nowSec + 300 },
+        keyOld,
+      );
+      const okOld = await httpJson(`http://127.0.0.1:${p1}/mcp`, {
+        method: 'POST',
+        headers: { 'x-twinbox-identity-token': oldTok },
+        body: { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'github_list_issues', arguments: { owner: 'acme', repo: 'web' } } },
+      });
+      assert.ok(!okOld.json?.error, `TB-14 old rotated key rejected on g1: ${okOld.text}`);
+
+      const replayRes = await httpJson(`http://127.0.0.1:${p2}/mcp`, {
+        method: 'POST',
+        headers: { 'x-twinbox-identity-token': oldTok },
+        body: { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'github_list_issues', arguments: { owner: 'acme', repo: 'web' } } },
+      });
+      assert.equal(replayRes.json?.error?.code, -32001, `TB-14 cross-instance JTI replay not blocked on g2: ${replayRes.text}`);
+
+      // Token signed with NEW key succeeds on guard #2
+      const newTok = signWith(
+        { agentId: 'rot-28', agentRole: 'tester', iss: 'twinbox-auth', aud: 'twinbox-guard', jti: 'jti_single_use_28_b', iat: nowSec, exp: nowSec + 300 },
+        keyNew,
+      );
+      const okNew = await httpJson(`http://127.0.0.1:${p2}/mcp`, {
+        method: 'POST',
+        headers: { 'x-twinbox-identity-token': newTok },
+        body: { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'github_list_issues', arguments: { owner: 'acme', repo: 'web' } } },
+      });
+      assert.ok(!okNew.json?.error, `TB-14 new rotated key rejected on g2: ${okNew.text}`);
+
+      await g1.stop();
+      await g2.stop();
+      return 'stdio child isolated from parent secrets; missing-iat rejected; key-ring rotation & cross-instance JTI replay verified';
     });
   } finally {
     for (const proc of managedProcs) {
