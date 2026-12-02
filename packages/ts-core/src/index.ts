@@ -18,6 +18,7 @@ export {
   signAgentIdentityToken,
   verifyAgentIdentityToken,
   type AgentIdentityClaims,
+  type VerifyIdentityOptions,
   type VerifyIdentityResult,
 } from "./policy/identity.js";
 export { ApprovalQueue } from "./approvals/approval-queue.js";

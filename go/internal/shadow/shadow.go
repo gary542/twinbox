@@ -14,7 +14,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// RecorderOptions configures schema-aware data minimization and retention on shadow recordings.
+// RecorderOptions configures recursive schema-aware data minimization and retention on shadow recordings.
 type RecorderOptions struct {
 	AllowFields   []string
 	OmitResponses bool
@@ -35,6 +35,13 @@ type Record struct {
 	Redactions     int            `json:"redactions"`
 	Pseudonyms     int            `json:"pseudonyms"`
 	PrivacyMode    string         `json:"privacyMode,omitempty"`
+}
+
+// PurgeResult reports verifiable deletion counts from PurgeExpiredRecords.
+type PurgeResult struct {
+	Path    string `json:"path"`
+	Removed int    `json:"removed"`
+	Kept    int    `json:"kept"`
 }
 
 type secretPattern struct {
@@ -61,62 +68,80 @@ var (
 	phoneRe        = regexp.MustCompile(`(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}`)
 	ipv4Re         = regexp.MustCompile(`\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b`)
 	nonDigitRe     = regexp.MustCompile(`\D`)
-	sensitiveKeyRe = regexp.MustCompile(`(?i)^(?:full_?name|first_?name|last_?name|customer_?name|address|street|street_?address|city|zip|postal_?code|dob|date_?of_?birth|ssn|phone|phone_?number|mobile|password|passwd|secret|token|api_?key|authorization|cookie|credit_?card|card_?number|cvv|iban|routing_?number|account_?number)$`)
+	sensitiveKeyRe = regexp.MustCompile(`(?i)^(?:full_?name|first_?name|last_?name|customer_?name|address|street|street_?address|city|zip|postal_?code|dob|date_?of_?birth|ssn|phone|phone_?number|mobile|password|passwd|secret|token|api_?key|authorization|cookie|credit_?card|card_?number|cvv|iban|routing_?number|account_?number|private_?key)$`)
 )
 
-// Recorder performs best-effort secret/PII scrubbing and optional schema-aware allowlist minimization.
-// Note: Regex + key-name scrubbing cannot guarantee zero PII in arbitrary unstructured prose;
-// configure AllowFields and OmitResponses for strict data minimization.
-type Recorder struct {
-	outputPath    string
-	mu            sync.Mutex
-	emailMap      map[string]string
-	phoneMap      map[string]string
-	ipMap         map[string]string
-	emailCounter  int
-	phoneCounter  int
-	ipCounter     int
-	allowFields   map[string]bool
-	omitResponses bool
-	retentionDays int
+// Scrubber performs reusable secret/PII scrubbing and recursive dot-path allowlist minimization
+// across primary traces (TB-03) and shadow recordings (TB-07).
+type Scrubber struct {
+	mu           sync.Mutex
+	emailMap     map[string]string
+	phoneMap     map[string]string
+	ipMap        map[string]string
+	emailCounter int
+	phoneCounter int
+	ipCounter    int
+	allowFields  map[string]bool
+	allowList    []string
 }
 
-// NewRecorder creates a shadow-traffic JSONL recorder with default options and 0600 file permissions.
-func NewRecorder(outputPath string) (*Recorder, error) {
-	return NewRecorderWithOptions(outputPath, RecorderOptions{})
-}
-
-// NewRecorderWithOptions creates a shadow-traffic JSONL recorder with allowlist/minimization options.
-func NewRecorderWithOptions(outputPath string, opts RecorderOptions) (*Recorder, error) {
-	if err := os.MkdirAll(filepath.Dir(outputPath), 0o700); err != nil {
-		return nil, err
-	}
+// NewScrubber creates a PrivacyScrubber with optional recursive dot-path allowFields.
+func NewScrubber(allowFields []string) *Scrubber {
 	var allow map[string]bool
-	for _, f := range opts.AllowFields {
+	var list []string
+	for _, f := range allowFields {
 		trimmed := strings.ToLower(strings.TrimSpace(f))
 		if trimmed != "" {
 			if allow == nil {
 				allow = map[string]bool{}
 			}
 			allow[trimmed] = true
+			list = append(list, trimmed)
 		}
 	}
-	ret := opts.RetentionDays
-	if ret <= 0 {
-		ret = 7
+	return &Scrubber{
+		emailMap:    make(map[string]string),
+		phoneMap:    make(map[string]string),
+		ipMap:       make(map[string]string),
+		allowFields: allow,
+		allowList:   list,
 	}
-	return &Recorder{
-		outputPath:    outputPath,
-		emailMap:      make(map[string]string),
-		phoneMap:      make(map[string]string),
-		ipMap:         make(map[string]string),
-		allowFields:   allow,
-		omitResponses: opts.OmitResponses,
-		retentionDays: ret,
-	}, nil
 }
 
-func (r *Recorder) scrubStringLocked(text string) (string, int, int) {
+func (s *Scrubber) HasAllowlist() bool {
+	return len(s.allowFields) > 0
+}
+
+func (s *Scrubber) isExactAllowedLocked(fullPath string) bool {
+	if len(s.allowFields) == 0 {
+		return true
+	}
+	if s.allowFields[fullPath] {
+		return true
+	}
+	parts := strings.Split(fullPath, ".")
+	for i := 1; i < len(parts); i++ {
+		if s.allowFields[strings.Join(parts[:i], ".")+".*"] {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Scrubber) hasDescendantAllowedLocked(fullPath string) bool {
+	if len(s.allowFields) == 0 {
+		return true
+	}
+	prefix := fullPath + "."
+	for _, a := range s.allowList {
+		if strings.HasPrefix(a, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Scrubber) scrubStringLocked(text string) (string, int, int) {
 	out := text
 	redactions := 0
 	pseudonyms := 0
@@ -133,11 +158,11 @@ func (r *Recorder) scrubStringLocked(text string) (string, int, int) {
 		if strings.HasSuffix(lower, "@synthetic.twinbox.local") {
 			return email
 		}
-		mapped, ok := r.emailMap[lower]
+		mapped, ok := s.emailMap[lower]
 		if !ok {
-			r.emailCounter++
-			mapped = fmt.Sprintf("user_%03d@synthetic.twinbox.local", r.emailCounter)
-			r.emailMap[lower] = mapped
+			s.emailCounter++
+			mapped = fmt.Sprintf("user_%03d@synthetic.twinbox.local", s.emailCounter)
+			s.emailMap[lower] = mapped
 		}
 		pseudonyms++
 		return mapped
@@ -148,11 +173,11 @@ func (r *Recorder) scrubStringLocked(text string) (string, int, int) {
 			return phone
 		}
 		key := nonDigitRe.ReplaceAllString(phone, "")
-		mapped, ok := r.phoneMap[key]
+		mapped, ok := s.phoneMap[key]
 		if !ok {
-			r.phoneCounter++
-			mapped = fmt.Sprintf("+1-555-01%02d", r.phoneCounter%100)
-			r.phoneMap[key] = mapped
+			s.phoneCounter++
+			mapped = fmt.Sprintf("+1-555-01%02d", s.phoneCounter%100)
+			s.phoneMap[key] = mapped
 		}
 		pseudonyms++
 		return mapped
@@ -162,12 +187,12 @@ func (r *Recorder) scrubStringLocked(text string) (string, int, int) {
 		if strings.HasPrefix(ip, "198.51.100.") || ip == "127.0.0.1" {
 			return ip
 		}
-		mapped, ok := r.ipMap[ip]
+		mapped, ok := s.ipMap[ip]
 		if !ok {
-			r.ipCounter++
-			octet := ((r.ipCounter - 1) % 250) + 1
+			s.ipCounter++
+			octet := ((s.ipCounter - 1) % 250) + 1
 			mapped = fmt.Sprintf("198.51.100.%d", octet)
-			r.ipMap[ip] = mapped
+			s.ipMap[ip] = mapped
 		}
 		pseudonyms++
 		return mapped
@@ -176,16 +201,16 @@ func (r *Recorder) scrubStringLocked(text string) (string, int, int) {
 	return out, redactions, pseudonyms
 }
 
-func (r *Recorder) scrubAnyLocked(v any, enforceAllowlist bool) (any, int, int) {
+func (s *Scrubber) scrubAnyLocked(v any, enforceAllowlist bool, pathPrefix string) (any, int, int) {
 	switch val := v.(type) {
 	case string:
-		return r.scrubStringLocked(val)
+		return s.scrubStringLocked(val)
 	case []any:
 		red, pse := 0, 0
 		out := make([]any, len(val))
 		for i, item := range val {
-			s, rc, pc := r.scrubAnyLocked(item, false)
-			out[i] = s
+			sc, rc, pc := s.scrubAnyLocked(item, enforceAllowlist, pathPrefix)
+			out[i] = sc
 			red += rc
 			pse += pc
 		}
@@ -195,18 +220,38 @@ func (r *Recorder) scrubAnyLocked(v any, enforceAllowlist bool) (any, int, int) 
 		out := make(map[string]any, len(val))
 		for k, item := range val {
 			lk := strings.ToLower(k)
-			if enforceAllowlist && len(r.allowFields) > 0 && !r.allowFields[lk] {
-				out[k] = "[OMITTED:NOT_ALLOWLISTED]"
-				red++
-				continue
+			fullPath := lk
+			if pathPrefix != "" {
+				fullPath = pathPrefix + "." + lk
 			}
-			if sensitiveKeyRe.MatchString(k) && !(len(r.allowFields) > 0 && r.allowFields[lk]) {
+			_, isMap := item.(map[string]any)
+			_, isSlice := item.([]any)
+			isContainer := isMap || isSlice
+
+			if enforceAllowlist && len(s.allowFields) > 0 {
+				exact := s.isExactAllowedLocked(fullPath)
+				hasChild := s.hasDescendantAllowedLocked(fullPath)
+				if isContainer {
+					if !hasChild && !s.allowFields[fullPath+".*"] {
+						out[k] = "[OMITTED:NOT_ALLOWLISTED]"
+						red++
+						continue
+					}
+				} else if !exact {
+					out[k] = "[OMITTED:NOT_ALLOWLISTED]"
+					red++
+					continue
+				}
+			}
+
+			if sensitiveKeyRe.MatchString(k) && !(len(s.allowFields) > 0 && s.isExactAllowedLocked(fullPath)) {
 				out[k] = fmt.Sprintf("[REDACTED:FIELD_%s]", strings.ToUpper(k))
 				red++
 				continue
 			}
-			s, rc, pc := r.scrubAnyLocked(item, false)
-			out[k] = s
+
+			sc, rc, pc := s.scrubAnyLocked(item, enforceAllowlist, fullPath)
+			out[k] = sc
 			red += rc
 			pse += pc
 		}
@@ -216,34 +261,76 @@ func (r *Recorder) scrubAnyLocked(v any, enforceAllowlist bool) (any, int, int) 
 	}
 }
 
+// ScrubValue scrubs any JSON-like value safely with thread synchronization.
+func (s *Scrubber) ScrubValue(v any, enforceAllowlist bool) (any, int, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.scrubAnyLocked(v, enforceAllowlist, "")
+}
+
+// Recorder performs secret/PII scrubbing and recursive schema-aware allowlist minimization.
+type Recorder struct {
+	outputPath    string
+	mu            sync.Mutex
+	scrubber      *Scrubber
+	omitResponses bool
+	retentionDays int
+}
+
+// NewRecorder creates a shadow-traffic JSONL recorder with default options and 0600 file permissions.
+func NewRecorder(outputPath string) (*Recorder, error) {
+	return NewRecorderWithOptions(outputPath, RecorderOptions{})
+}
+
+// NewRecorderWithOptions creates a shadow-traffic JSONL recorder with allowlist/minimization options.
+func NewRecorderWithOptions(outputPath string, opts RecorderOptions) (*Recorder, error) {
+	if err := os.MkdirAll(filepath.Dir(outputPath), 0o700); err != nil {
+		return nil, err
+	}
+	ret := opts.RetentionDays
+	if ret <= 0 {
+		ret = 7
+	}
+	return &Recorder{
+		outputPath:    outputPath,
+		scrubber:      NewScrubber(opts.AllowFields),
+		omitResponses: opts.OmitResponses,
+		retentionDays: ret,
+	}, nil
+}
+
 // Record scrubs args & response and appends one JSONL line to disk with 0600 permissions.
 func (r *Recorder) Record(tool string, args map[string]any, resp any, status int, decision, ruleID string) error {
+	return r.RecordAt(tool, args, resp, status, decision, ruleID, time.Now().UTC())
+}
+
+// RecordAt records one shadow entry stamped with an explicit timestamp (aids deterministic retention testing).
+func (r *Recorder) RecordAt(tool string, args map[string]any, resp any, status int, decision, ruleID string, now time.Time) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	sArgsAny, r1, p1 := r.scrubAnyLocked(args, len(r.allowFields) > 0)
+	sArgsAny, r1, p1 := r.scrubber.ScrubValue(args, r.scrubber.HasAllowlist())
 	var sResp any
 	var r2, p2 int
 	if r.omitResponses {
 		sResp = "[OMITTED:DATA_MINIMIZATION]"
 		r2 = 1
 	} else {
-		sResp, r2, p2 = r.scrubAnyLocked(resp, false)
+		sResp, r2, p2 = r.scrubber.ScrubValue(resp, false)
 	}
 	sArgs, _ := sArgsAny.(map[string]any)
 	if sArgs == nil {
 		sArgs = map[string]any{}
 	}
 
-	now := time.Now().UTC()
 	mode := "best-effort-scrub"
-	if len(r.allowFields) > 0 {
+	if r.scrubber.HasAllowlist() {
 		mode = "allowlist"
 	}
 
 	rec := Record{
-		Timestamp:      now.Format(time.RFC3339),
-		ExpiresAt:      now.Add(time.Duration(r.retentionDays) * 24 * time.Hour).Format(time.RFC3339),
+		Timestamp:      now.UTC().Format(time.RFC3339),
+		ExpiresAt:      now.UTC().Add(time.Duration(r.retentionDays) * 24 * time.Hour).Format(time.RFC3339),
 		Protocol:       "mcp",
 		Tool:           tool,
 		Arguments:      sArgs,
@@ -267,6 +354,70 @@ func (r *Recorder) Record(tool string, args map[string]any, resp any, status int
 	_ = os.Chmod(r.outputPath, 0o600)
 	_, err = f.Write(append(b, '\n'))
 	return err
+}
+
+// PurgeExpired removes expired records from this recorder's shadow JSONL file.
+func (r *Recorder) PurgeExpired(now time.Time) (PurgeResult, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return PurgeExpiredRecords(r.outputPath, now)
+}
+
+// PurgeExpiredRecords rewrites jsonlPath atomically (0600) dropping any expired entries (TB-07).
+func PurgeExpiredRecords(jsonlPath string, now time.Time) (PurgeResult, error) {
+	abs, err := filepath.Abs(jsonlPath)
+	if err != nil {
+		return PurgeResult{}, err
+	}
+	raw, err := os.ReadFile(abs)
+	if os.IsNotExist(err) {
+		return PurgeResult{Path: abs}, nil
+	}
+	if err != nil {
+		return PurgeResult{}, err
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	lines := strings.Split(string(raw), "\n")
+	kept := make([]string, 0, len(lines))
+	removed := 0
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		var rec Record
+		if err := json.Unmarshal([]byte(trimmed), &rec); err != nil {
+			removed++
+			continue
+		}
+		if strings.TrimSpace(rec.ExpiresAt) != "" {
+			exp, err := time.Parse(time.RFC3339, rec.ExpiresAt)
+			if err != nil || !exp.After(now) {
+				removed++
+				continue
+			}
+		}
+		kept = append(kept, trimmed)
+	}
+
+	tmp := fmt.Sprintf("%s.purge.%d.tmp", abs, os.Getpid())
+	content := ""
+	if len(kept) > 0 {
+		content = strings.Join(kept, "\n") + "\n"
+	}
+	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
+		return PurgeResult{}, err
+	}
+	_ = os.Chmod(tmp, 0o600)
+	if err := os.Rename(tmp, abs); err != nil {
+		_ = os.Remove(tmp)
+		return PurgeResult{}, err
+	}
+	return PurgeResult{Path: abs, Removed: removed, Kept: len(kept)}, nil
 }
 
 // ImportOptions configures scenario generation from a shadow JSONL file.

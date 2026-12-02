@@ -1,6 +1,8 @@
 package policy
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -122,6 +124,7 @@ type EvalInput struct {
 	DryRun          bool           `json:"dryRun,omitempty"`
 	NowMs           int64          `json:"nowMs,omitempty"`
 	RequestID       string         `json:"requestId,omitempty"`
+	Approved        bool           `json:"approved,omitempty"`
 	AgentID         string         `json:"agentId,omitempty"`
 	AgentRole       string         `json:"agentRole,omitempty"`
 	DelegatorID     string         `json:"delegatorId,omitempty"`
@@ -171,11 +174,12 @@ func DetectCovertChannel(text string) (bool, string) {
 }
 
 type EvalResult struct {
-	Decision string              `json:"decision"`
-	RuleID   string              `json:"ruleId,omitempty"`
-	Severity string              `json:"severity,omitempty"`
-	Message  string              `json:"message,omitempty"`
-	Budget   *BudgetDecisionInfo `json:"budget,omitempty"`
+	Decision         string              `json:"decision"`
+	RuleID           string              `json:"ruleId,omitempty"`
+	Severity         string              `json:"severity,omitempty"`
+	Message          string              `json:"message,omitempty"`
+	BudgetRequestKey string              `json:"budgetRequestKey,omitempty"`
+	Budget           *BudgetDecisionInfo `json:"budget,omitempty"`
 }
 
 type budgetLedgerEntry struct {
@@ -261,6 +265,26 @@ func (e *Engine) RollbackBudgetRequest(requestID string) (int64, error) {
 		return 0, nil
 	}
 	return st.RollbackBudgetRequest(requestID)
+}
+
+func (e *Engine) MarkBudgetUncertain(requestID string) (int64, error) {
+	e.mu.Lock()
+	st := e.budgetStore
+	e.mu.Unlock()
+	if st == nil || strings.TrimSpace(requestID) == "" {
+		return 0, nil
+	}
+	return st.MarkBudgetUncertain(requestID)
+}
+
+// ScopeRequestID binds an idempotency key to principal, operation, and delta so retries cannot cross boundaries (TB-04).
+func ScopeRequestID(rawRequestID, agentID, operation string, delta float64) string {
+	clean := strings.TrimSpace(rawRequestID)
+	if clean == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%g|%s", agentID, operation, delta, clean)))
+	return hex.EncodeToString(sum[:])[:32]
 }
 
 func (e *Engine) ShouldReleaseBudgetOnUpstreamError(toolOrRoute string) bool {
@@ -670,17 +694,24 @@ func (e *Engine) Evaluate(in EvalInput) EvalResult {
 			continue
 		}
 
+		action := r.Action
 		sev := r.Severity
+		msg := r.Message
+		if in.Approved && strings.EqualFold(action, "require_approval") {
+			action = "allow"
+			sev = "info"
+			msg = fmt.Sprintf("Approved by human operator (%s)", r.ID)
+		}
 		if sev == "" {
 			sev = "warning"
 		}
 		res := EvalResult{
-			Decision: r.Action,
+			Decision: action,
 			RuleID:   r.ID,
 			Severity: sev,
-			Message:  r.Message,
+			Message:  msg,
 		}
-		prio := actionPriority(r.Action)
+		prio := actionPriority(action)
 		if prio > bestPrio {
 			bestPrio = prio
 			cp := res
@@ -702,13 +733,20 @@ func (e *Engine) Evaluate(in EvalInput) EvalResult {
 	}
 	provisionallyAllowed := provisionalDecision == "allow" || provisionalDecision == "warn"
 
+	opKey := firstNonEmpty(in.ToolOrRoute, in.Tool, in.Route)
+	totalDelta := 0.0
+	for _, c := range budgetCandidates {
+		totalDelta += c.item.Delta
+	}
+	scopedReqID := ScopeRequestID(in.RequestID, agentID, opKey, totalDelta)
+
 	if provisionallyAllowed && len(budgetCandidates) > 0 {
 		if e.budgetStore != nil {
 			items := make([]storage.BudgetCheckItem, len(budgetCandidates))
 			for i, c := range budgetCandidates {
 				items[i] = c.item
 			}
-			reserveRes, err := e.budgetStore.TryReserveBudgets(items, nowMs, in.RequestID, in.DryRun)
+			reserveRes, err := e.budgetStore.TryReserveBudgets(items, nowMs, scopedReqID, in.DryRun)
 			if err != nil {
 				return EvalResult{
 					Decision: "deny",
@@ -760,7 +798,7 @@ func (e *Engine) Evaluate(in EvalInput) EvalResult {
 				}
 			}
 		} else {
-			reqID := strings.TrimSpace(in.RequestID)
+			reqID := scopedReqID
 			allDedup := false
 			if reqID != "" {
 				allDedup = true
@@ -837,17 +875,20 @@ func (e *Engine) Evaluate(in EvalInput) EvalResult {
 	}
 
 	if best != nil {
-		return *best
+		out := *best
+		out.BudgetRequestKey = scopedReqID
+		return out
 	}
 	if def == "deny" {
 		return EvalResult{
-			Decision: "deny",
-			RuleID:   "default_deny",
-			Severity: "critical",
-			Message:  "Denied by default_action: deny (production fail-closed policy).",
+			Decision:         "deny",
+			RuleID:           "default_deny",
+			Severity:         "critical",
+			Message:          "Denied by default_action: deny (production fail-closed policy).",
+			BudgetRequestKey: scopedReqID,
 		}
 	}
-	return EvalResult{Decision: def}
+	return EvalResult{Decision: def, BudgetRequestKey: scopedReqID}
 }
 
 func firstNonEmpty(vals ...string) string {

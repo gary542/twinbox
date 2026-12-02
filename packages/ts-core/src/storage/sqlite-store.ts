@@ -192,6 +192,12 @@ CREATE TABLE IF NOT EXISTS budget_ledger (
 
 CREATE INDEX IF NOT EXISTS idx_budget_ledger_key_ts ON budget_ledger(ledger_key, ts_ms);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_budget_ledger_req ON budget_ledger(ledger_key, request_id) WHERE request_id != '';
+
+CREATE TABLE IF NOT EXISTS revoked_tokens (
+  jti TEXT PRIMARY KEY,
+  revoked_at_ms INTEGER NOT NULL,
+  reason TEXT NOT NULL DEFAULT ''
+);
 `;
 
 function sanitizeLabel(label: string): string {
@@ -238,10 +244,15 @@ export class SqliteStore implements DurableBudgetStore {
     this.snapshotsDir = path.join(this.sandboxDir, "snapshots");
     this.twinsDir = path.join(this.sandboxDir, "twins");
 
-    fs.mkdirSync(this.sandboxDir, { recursive: true });
-    fs.mkdirSync(this.snapshotsDir, { recursive: true });
-    fs.mkdirSync(this.twinsDir, { recursive: true });
+    fs.mkdirSync(this.sandboxDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(this.snapshotsDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(this.twinsDir, { recursive: true, mode: 0o700 });
     this.open();
+    try {
+      fs.chmodSync(this.dbPath, 0o600);
+    } catch {
+      // Ignore on filesystems without POSIX chmod
+    }
   }
 
   private open(): void {
@@ -1083,14 +1094,14 @@ export class SqliteStore implements DurableBudgetStore {
       const cutoff = nowMs - windowSeconds * 1000;
       const row = this.db
         .prepare(
-          "SELECT COALESCE(SUM(amount), 0) AS used, COUNT(*) AS cnt FROM budget_ledger WHERE ledger_key = ? AND status IN ('reserved', 'committed') AND ts_ms >= ?",
+          "SELECT COALESCE(SUM(amount), 0) AS used, COUNT(*) AS cnt FROM budget_ledger WHERE ledger_key = ? AND status IN ('reserved', 'committed', 'uncertain') AND ts_ms >= ?",
         )
         .get(ledgerKey, cutoff) as { used: number; cnt: number } | undefined;
       return { used: Number(row?.used ?? 0), callCount: Number(row?.cnt ?? 0) };
     }
     const row = this.db
       .prepare(
-        "SELECT COALESCE(SUM(amount), 0) AS used, COUNT(*) AS cnt FROM budget_ledger WHERE ledger_key = ? AND status IN ('reserved', 'committed')",
+        "SELECT COALESCE(SUM(amount), 0) AS used, COUNT(*) AS cnt FROM budget_ledger WHERE ledger_key = ? AND status IN ('reserved', 'committed', 'uncertain')",
       )
       .get(ledgerKey) as { used: number; cnt: number } | undefined;
     return { used: Number(row?.used ?? 0), callCount: Number(row?.cnt ?? 0) };
@@ -1108,13 +1119,12 @@ export class SqliteStore implements DurableBudgetStore {
     this.db.exec("BEGIN IMMEDIATE;");
     try {
       const cleanReqId = (requestId || "").trim();
-      // 1. Check idempotent retry: if requestId is already recorded for all keys, do not double-charge
       if (cleanReqId) {
         let allDedup = true;
         for (const item of items) {
           const existing = this.db
             .prepare(
-              "SELECT id FROM budget_ledger WHERE ledger_key = ? AND request_id = ? AND status IN ('reserved', 'committed') LIMIT 1",
+              "SELECT id FROM budget_ledger WHERE ledger_key = ? AND request_id = ? AND status IN ('reserved', 'committed', 'uncertain') LIMIT 1",
             )
             .get(item.ledgerKey, cleanReqId);
           if (!existing) {
@@ -1128,7 +1138,6 @@ export class SqliteStore implements DurableBudgetStore {
         }
       }
 
-      // 2. Check every budget rule atomically inside the write lock
       for (const item of items) {
         const { used } = this.getBudgetUsage(item.ledgerKey, item.windowSeconds, nowMs);
         const projected = used + item.delta;
@@ -1150,7 +1159,6 @@ export class SqliteStore implements DurableBudgetStore {
         }
       }
 
-      // 3. Commit reservation unless dryRun
       if (!dryRun) {
         const ins = this.db.prepare(
           "INSERT INTO budget_ledger (ledger_key, request_id, amount, ts_ms, status) VALUES (?, ?, ?, ?, 'committed')",
@@ -1176,7 +1184,18 @@ export class SqliteStore implements DurableBudgetStore {
     if (!clean) return 0;
     const info = this.db
       .prepare(
-        "UPDATE budget_ledger SET status = 'rolled_back' WHERE request_id = ? AND status IN ('reserved', 'committed')",
+        "UPDATE budget_ledger SET status = 'rolled_back' WHERE request_id = ? AND status IN ('reserved', 'committed', 'uncertain')",
+      )
+      .run(clean);
+    return Number(info.changes ?? 0);
+  }
+
+  public markBudgetUncertain(requestId: string): number {
+    const clean = (requestId || "").trim();
+    if (!clean) return 0;
+    const info = this.db
+      .prepare(
+        "UPDATE budget_ledger SET status = 'uncertain' WHERE request_id = ? AND status IN ('reserved', 'committed')",
       )
       .run(clean);
     return Number(info.changes ?? 0);
@@ -1184,5 +1203,32 @@ export class SqliteStore implements DurableBudgetStore {
 
   public resetBudgets(): void {
     this.db.exec("DELETE FROM budget_ledger;");
+  }
+
+  // --- Durable token revocation list (TB-05) ---
+
+  public revokeToken(jti: string, reason = "revoked"): void {
+    const clean = jti.trim();
+    if (!clean) return;
+    this.db
+      .prepare("INSERT OR REPLACE INTO revoked_tokens (jti, revoked_at_ms, reason) VALUES (?, ?, ?)")
+      .run(clean, Date.now(), reason);
+  }
+
+  public isTokenRevoked(jti: string): boolean {
+    const clean = jti.trim();
+    if (!clean) return false;
+    const row = this.db.prepare("SELECT jti FROM revoked_tokens WHERE jti = ? LIMIT 1").get(clean);
+    return Boolean(row);
+  }
+
+  // --- Verifiable trace retention purge (TB-07) ---
+
+  public purgeExpiredTraces(retentionDays: number, nowMs = Date.now()): { removed: number; kept: number } {
+    const days = Number.isFinite(retentionDays) && retentionDays >= 0 ? retentionDays : 7;
+    const cutoffMs = nowMs - Math.floor(days * 86_400_000);
+    const info = this.db.prepare("DELETE FROM traces WHERE timestamp_ms < ?").run(cutoffMs);
+    const keptRow = this.db.prepare("SELECT COUNT(*) AS cnt FROM traces").get() as { cnt: number } | undefined;
+    return { removed: Number(info.changes ?? 0), kept: Number(keptRow?.cnt ?? 0) };
   }
 }

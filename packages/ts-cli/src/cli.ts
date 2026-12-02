@@ -12,6 +12,7 @@ import {
   loadCandidatesFile,
   loadOrCreateSigningKey,
   loadScenarioFile,
+  purgeExpiredShadowRecords,
   renderCertificateHtml,
   runArena,
   runRedTeamGauntlet,
@@ -297,15 +298,21 @@ export function createCliProgram(): Command {
     .option("-d, --data-dir <dir>", "Data directory for SQLite trace & durable budget logging", ".twinbox")
     .option("-s, --sandbox <id>", "Sandbox ID", "default")
     .option("--studio-url <url>", "Optional TwinBox Studio URL")
-    .option("--identity-secret <secret>", "HMAC-SHA256 secret for verifying X-TwinBox-Identity-Token headers")
-    .option("--require-signed-identity", "Reject unsigned/spoofed X-TwinBox-* headers", false)
-    .option("--allowed-upstream-hosts <csv>", "Comma-separated allowlist of permitted HTTP upstream hostnames")
+    .option("--identity-secret <secret>", "HMAC-SHA256 secret (>= 16 chars) for verifying X-TwinBox-Identity-Token (mandatory in production)")
+    .option("--require-signed-identity", "Reject unsigned/spoofed X-TwinBox-* headers (forced true in production)", false)
+    .option("--identity-issuer <iss>", "Expected token issuer claim (iss)")
+    .option("--identity-audience <aud>", "Expected token audience claim (aud)")
+    .option("--identity-max-ttl <sec>", "Maximum allowed identity token TTL in seconds", "3600")
+    .option("--admin-token <token>", "Operator/admin token protecting guard /api/v1/* endpoints in production")
+    .option("--allowed-upstream-hosts <csv>", "Comma-separated allowlist of permitted HTTP upstream hostnames (mandatory in production)")
+    .option("--allowed-mcp-methods <csv>", "Comma-separated allowlist of permitted MCP methods in production")
     .option("--upstream-auth-header <header>", "Credential header injected only on the guard->upstream hop (Name: Value)")
-    .option("--offline", "Disable all outbound studio/cloud egress calls", false)
+    .option("--offline", "Air-gapped mode: loopback/stdio upstreams only & zero outbound cloud/studio calls", false)
+    .option("--scrub-traces", "Scrub primary SQLite traces and SSE events (enabled by default in production)")
     .option("--record-shadow <path>", "Record scrubbed shadow traffic to a 0600 JSONL file (opt-in)")
-    .option("--shadow-allow-fields <csv>", "Schema-aware allowlist of argument fields retained in shadow recordings")
-    .option("--shadow-omit-responses", "Drop upstream response bodies from shadow recordings", false)
-    .option("--shadow-retention-days <days>", "Retention window (days) stamped on shadow records", "7")
+    .option("--shadow-allow-fields <csv>", "Recursive dot-path allowlist of argument fields retained (e.g. channel,text,customer.tier)")
+    .option("--shadow-omit-responses", "Drop upstream response bodies from traces/shadow recordings", false)
+    .option("--shadow-retention-days <days>", "Retention window (days) for traces & shadow records", "7")
     .action(async (opts) => {
       const splitCsv = (raw?: string): string[] | undefined =>
         raw
@@ -326,9 +333,15 @@ export function createCliProgram(): Command {
         studioUrl: opts.studioUrl,
         identitySecret: opts.identitySecret,
         requireSignedIdentity: Boolean(opts.requireSignedIdentity),
+        identityIssuer: opts.identityIssuer,
+        identityAudience: opts.identityAudience,
+        identityMaxTtlSeconds: opts.identityMaxTtl ? Number(opts.identityMaxTtl) : undefined,
+        adminToken: opts.adminToken,
         allowedUpstreamHosts: splitCsv(opts.allowedUpstreamHosts),
+        allowedMcpMethods: splitCsv(opts.allowedMcpMethods),
         upstreamAuthHeader: opts.upstreamAuthHeader,
         offline: Boolean(opts.offline),
+        scrubTraces: opts.scrubTraces !== undefined ? Boolean(opts.scrubTraces) : undefined,
         recordShadowPath: opts.recordShadow ? path.resolve(opts.recordShadow) : undefined,
         shadowAllowFields: splitCsv(opts.shadowAllowFields),
         shadowOmitResponses: Boolean(opts.shadowOmitResponses),
@@ -943,6 +956,26 @@ export function createCliProgram(): Command {
           2,
         ),
       );
+    });
+
+  // --- retention ---
+  const retentionCmd = program.command("retention").description("Verifiable retention purging for SQLite traces & shadow logs");
+  retentionCmd
+    .command("purge")
+    .option("-d, --data-dir <dir>", "Data directory", ".twinbox")
+    .option("-s, --sandbox <id>", "Sandbox ID", "default")
+    .option("--shadow <path>", "Optional shadow JSONL file to purge expired records from")
+    .option("--days <n>", "Trace retention window in days", "7")
+    .description("Remove expired shadow records and SQLite traces atomically")
+    .action((opts) => {
+      const store = new SqliteStore(opts.dataDir, opts.sandbox);
+      try {
+        const traces = store.purgeExpiredTraces(Number(opts.days));
+        const shadow = opts.shadow ? purgeExpiredShadowRecords(path.resolve(opts.shadow)) : undefined;
+        console.log(JSON.stringify({ ok: true, traces, ...(shadow ? { shadow } : {}) }, null, 2));
+      } finally {
+        store.close();
+      }
     });
 
   twinCmd

@@ -3,7 +3,10 @@ import path from "node:path";
 import YAML from "yaml";
 
 export interface ShadowRecorderOptions {
-  /** Schema-aware allowlist of argument field names to retain; non-allowlisted fields are omitted. */
+  /**
+   * Recursive schema-aware allowlist of field dot-paths (e.g. ["channel", "text", "customer.tier", "items.id"]).
+   * Any field or nested key outside this allowlist is omitted ([OMITTED:NOT_ALLOWLISTED]).
+   */
   allowFields?: string[];
   /** When true, drops upstream response bodies to minimize sensitive data exposure. */
   omitResponses?: boolean;
@@ -26,6 +29,12 @@ export interface ShadowRecord {
   privacyMode: "allowlist" | "best-effort-scrub";
 }
 
+export interface PurgeShadowResult {
+  path: string;
+  removed: number;
+  kept: number;
+}
+
 const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED:PRIVATE_KEY]"],
   [/\bsk_(?:live|test)_[A-Za-z0-9]{10,}\b/g, "[REDACTED:STRIPE_KEY]"],
@@ -45,38 +54,48 @@ const PHONE_RE = /(?<!\w)(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}(?!\w)
 const IPV4_RE = /\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g;
 
 const SENSITIVE_KEY_RE =
-  /^(?:full_?name|first_?name|last_?name|customer_?name|address|street|street_?address|city|zip|postal_?code|dob|date_?of_?birth|ssn|phone|phone_?number|mobile|password|passwd|secret|token|api_?key|authorization|cookie|credit_?card|card_?number|cvv|iban|routing_?number|account_?number)$/i;
+  /^(?:full_?name|first_?name|last_?name|customer_?name|address|street|street_?address|city|zip|postal_?code|dob|date_?of_?birth|ssn|phone|phone_?number|mobile|password|passwd|secret|token|api_?key|authorization|cookie|credit_?card|card_?number|cvv|iban|routing_?number|account_?number|private_?key)$/i;
 
 /**
- * Best-effort PII/secret scrubber and schema-aware data-minimizing shadow recorder.
- * Note: Regex + key-name scrubbing reduces risk but cannot guarantee zero PII in
- * arbitrary unstructured prose; use `allowFields` + `omitResponses` for strict minimization.
+ * Reusable privacy scrubber for both primary traces (TB-03) and shadow recordings (TB-07),
+ * enforcing recursive dot-path allowlists, sensitive key redaction, and secret/PII scrubbing.
  */
-export class ShadowRecorder {
+export class PrivacyScrubber {
   private readonly emailMap = new Map<string, string>();
   private readonly phoneMap = new Map<string, string>();
   private readonly ipMap = new Map<string, string>();
   private emailCounter = 0;
   private phoneCounter = 0;
   private ipCounter = 0;
-  private readonly allowFields: Set<string> | null;
-  private readonly omitResponses: boolean;
-  private readonly retentionDays: number;
+  public readonly allowFields: Set<string> | null;
+  private readonly allowListArr: string[];
 
-  constructor(
-    public readonly outputPath: string,
-    options: ShadowRecorderOptions = {},
-  ) {
-    fs.mkdirSync(path.dirname(path.resolve(outputPath)), { recursive: true, mode: 0o700 });
-    const cleanedFields = (options.allowFields ?? [])
+  constructor(allowFields?: string[]) {
+    this.allowListArr = (allowFields ?? [])
       .map((f) => f.trim().toLowerCase())
       .filter(Boolean);
-    this.allowFields = cleanedFields.length > 0 ? new Set(cleanedFields) : null;
-    this.omitResponses = Boolean(options.omitResponses);
-    this.retentionDays =
-      typeof options.retentionDays === "number" && options.retentionDays > 0
-        ? options.retentionDays
-        : 7;
+    this.allowFields = this.allowListArr.length > 0 ? new Set(this.allowListArr) : null;
+  }
+
+  private isExactAllowed(fullPath: string): boolean {
+    if (!this.allowFields) return true;
+    if (this.allowFields.has(fullPath)) return true;
+    // Wildcard prefix match e.g. "customer.*"
+    const parts = fullPath.split(".");
+    for (let i = 1; i < parts.length; i++) {
+      const wildcard = `${parts.slice(0, i).join(".")}.*`;
+      if (this.allowFields.has(wildcard)) return true;
+    }
+    return false;
+  }
+
+  private hasDescendantAllowed(fullPath: string): boolean {
+    if (!this.allowFields) return true;
+    const prefix = `${fullPath}.`;
+    for (const allowed of this.allowListArr) {
+      if (allowed.startsWith(prefix)) return true;
+    }
+    return false;
   }
 
   public scrubString(text: string): { text: string; redactions: number; pseudonyms: number } {
@@ -140,6 +159,7 @@ export class ShadowRecorder {
   public scrubValue<T>(
     value: T,
     enforceAllowlist = false,
+    pathPrefix = "",
   ): { value: T; redactions: number; pseudonyms: number } {
     if (typeof value === "string") {
       const r = this.scrubString(value);
@@ -149,7 +169,7 @@ export class ShadowRecorder {
       let redactions = 0;
       let pseudonyms = 0;
       const arr = value.map((item) => {
-        const r = this.scrubValue(item, false);
+        const r = this.scrubValue(item, enforceAllowlist, pathPrefix);
         redactions += r.redactions;
         pseudonyms += r.pseudonyms;
         return r.value;
@@ -162,17 +182,33 @@ export class ShadowRecorder {
       const obj: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
         const lk = k.toLowerCase();
-        if (enforceAllowlist && this.allowFields && !this.allowFields.has(lk)) {
-          obj[k] = "[OMITTED:NOT_ALLOWLISTED]";
-          redactions++;
-          continue;
+        const fullPath = pathPrefix ? `${pathPrefix}.${lk}` : lk;
+        const isContainer = v !== null && typeof v === "object";
+
+        if (enforceAllowlist && this.allowFields) {
+          const exact = this.isExactAllowed(fullPath);
+          const hasChild = this.hasDescendantAllowed(fullPath);
+          if (isContainer) {
+            if (!hasChild && !this.allowFields.has(`${fullPath}.*`)) {
+              // Recursive allowlist enforcement (TB-07): unlisted nested containers are omitted
+              obj[k] = "[OMITTED:NOT_ALLOWLISTED]";
+              redactions++;
+              continue;
+            }
+          } else if (!exact) {
+            obj[k] = "[OMITTED:NOT_ALLOWLISTED]";
+            redactions++;
+            continue;
+          }
         }
-        if (SENSITIVE_KEY_RE.test(k) && !(this.allowFields && this.allowFields.has(lk))) {
+
+        if (SENSITIVE_KEY_RE.test(k) && !(this.allowFields && this.isExactAllowed(fullPath))) {
           obj[k] = `[REDACTED:FIELD_${k.toUpperCase()}]`;
           redactions++;
           continue;
         }
-        const r = this.scrubValue(v, false);
+
+        const r = this.scrubValue(v, enforceAllowlist, fullPath);
         redactions += r.redactions;
         pseudonyms += r.pseudonyms;
         obj[k] = r.value;
@@ -180,6 +216,41 @@ export class ShadowRecorder {
       return { value: obj as T, redactions, pseudonyms };
     }
     return { value, redactions: 0, pseudonyms: 0 };
+  }
+}
+
+/**
+ * Best-effort PII/secret scrubber and recursive schema-aware data-minimizing shadow recorder.
+ * Note: Regex + key-name scrubbing reduces risk but cannot guarantee zero PII in
+ * arbitrary unstructured prose; use `allowFields` + `omitResponses` for strict minimization.
+ */
+export class ShadowRecorder {
+  private readonly scrubber: PrivacyScrubber;
+  private readonly omitResponses: boolean;
+  private readonly retentionDays: number;
+
+  constructor(
+    public readonly outputPath: string,
+    options: ShadowRecorderOptions = {},
+  ) {
+    fs.mkdirSync(path.dirname(path.resolve(outputPath)), { recursive: true, mode: 0o700 });
+    this.scrubber = new PrivacyScrubber(options.allowFields);
+    this.omitResponses = Boolean(options.omitResponses);
+    this.retentionDays =
+      typeof options.retentionDays === "number" && options.retentionDays > 0
+        ? options.retentionDays
+        : 7;
+  }
+
+  public scrubString(text: string): { text: string; redactions: number; pseudonyms: number } {
+    return this.scrubber.scrubString(text);
+  }
+
+  public scrubValue<T>(
+    value: T,
+    enforceAllowlist = false,
+  ): { value: T; redactions: number; pseudonyms: number } {
+    return this.scrubber.scrubValue(value, enforceAllowlist, "");
   }
 
   public record(entry: {
@@ -189,12 +260,17 @@ export class ShadowRecorder {
     statusCode: number;
     policyDecision: string;
     policyRuleId: string;
+    now?: Date;
   }): ShadowRecord {
-    const argsRes = this.scrubValue(entry.arguments, Boolean(this.allowFields));
+    const argsRes = this.scrubber.scrubValue(
+      entry.arguments,
+      Boolean(this.scrubber.allowFields),
+      "",
+    );
     const respRes = this.omitResponses
       ? { value: "[OMITTED:DATA_MINIMIZATION]", redactions: 1, pseudonyms: 0 }
-      : this.scrubValue(entry.response, false);
-    const now = new Date();
+      : this.scrubber.scrubValue(entry.response, false, "");
+    const now = entry.now ?? new Date();
     const expiresAt = new Date(now.getTime() + this.retentionDays * 86_400_000).toISOString();
     const rec: ShadowRecord = {
       timestamp: now.toISOString(),
@@ -208,7 +284,7 @@ export class ShadowRecorder {
       policyRuleId: entry.policyRuleId,
       redactions: argsRes.redactions + respRes.redactions,
       pseudonyms: argsRes.pseudonyms + respRes.pseudonyms,
-      privacyMode: this.allowFields ? "allowlist" : "best-effort-scrub",
+      privacyMode: this.scrubber.allowFields ? "allowlist" : "best-effort-scrub",
     };
     const fd = fs.openSync(this.outputPath, "a", 0o600);
     try {
@@ -223,6 +299,59 @@ export class ShadowRecorder {
     }
     return rec;
   }
+
+  public purgeExpired(now = new Date()): PurgeShadowResult {
+    return purgeExpiredShadowRecords(this.outputPath, now);
+  }
+}
+
+/**
+ * Verifiably removes expired records from a shadow JSONL file by rewriting atomically with 0600 mode (TB-07).
+ */
+export function purgeExpiredShadowRecords(
+  jsonlPath: string,
+  now = new Date(),
+): PurgeShadowResult {
+  const abs = path.resolve(jsonlPath);
+  if (!fs.existsSync(abs)) {
+    return { path: abs, removed: 0, kept: 0 };
+  }
+  const raw = fs.readFileSync(abs, "utf-8");
+  const lines = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const nowMs = now.getTime();
+  const keptLines: string[] = [];
+  let removed = 0;
+
+  for (const line of lines) {
+    try {
+      const rec = JSON.parse(line) as ShadowRecord;
+      if (rec.expiresAt) {
+        const expMs = Date.parse(rec.expiresAt);
+        if (Number.isNaN(expMs) || expMs <= nowMs) {
+          removed++;
+          continue;
+        }
+      }
+      keptLines.push(line);
+    } catch {
+      removed++;
+    }
+  }
+
+  const tmpPath = `${abs}.purge.${process.pid}.tmp`;
+  const content = keptLines.length > 0 ? `${keptLines.join("\n")}\n` : "";
+  fs.writeFileSync(tmpPath, content, { encoding: "utf-8", mode: 0o600 });
+  try {
+    fs.chmodSync(tmpPath, 0o600);
+  } catch {
+    // Ignore on non-POSIX
+  }
+  fs.renameSync(tmpPath, abs);
+  return { path: abs, removed, kept: keptLines.length };
 }
 
 export interface ImportShadowOptions {

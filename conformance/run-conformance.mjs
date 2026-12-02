@@ -1579,8 +1579,16 @@ async function runEditionSuite(edition, opts) {
       });
       assert.equal(spoofRes.json?.error?.code, -32001, `Spoofed unsigned request was not blocked: ${spoofRes.text}`);
 
-      // Valid HMAC-SHA256 signed identity token
-      const claims = { agentId: 'fin-1', agentRole: 'finance-executor', workflowId: 'wf-prod', iat: Math.floor(Date.now() / 1000) };
+      // Valid HMAC-SHA256 signed identity token (with short-lived finite exp & jti for production TB-05)
+      const nowSec = Math.floor(Date.now() / 1000);
+      const claims = {
+        agentId: 'fin-1',
+        agentRole: 'finance-executor',
+        workflowId: 'wf-prod',
+        jti: 'jti_conf_20',
+        iat: nowSec,
+        exp: nowSec + 300,
+      };
       const pB64 = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url');
       const sB64 = crypto.createHmac('sha256', secret).update(pB64, 'utf8').digest('base64url');
       const signedToken = `tbx_id_${pB64}.${sB64}`;
@@ -1803,6 +1811,347 @@ async function runEditionSuite(edition, opts) {
       assert.ok(rawShadow.includes('[OMITTED:NOT_ALLOWLISTED]') && rawShadow.includes('[OMITTED:DATA_MINIMIZATION]'));
 
       return 'trusted key-ring rotation PASS, self-signed & display-tamper rejected, 0600 allowlist shadow verified';
+    });
+
+    // 23. Cycle 02 TB-01, TB-02, TB-05: Mandatory Prod Auth, Offline Air-Gap & Token Lifecycle/Revocation
+    await runCheck('23. Cycle 02 TB-01/02/05: Mandatory Auth, Air-Gap & Token Revocation', async () => {
+      const c2Dir = makeTempDir(`twinbox-${edition}-c2-auth-`);
+      tempDirs.push(c2Dir);
+      const polPath = path.join(c2Dir, 'prod.yaml');
+      fs.writeFileSync(
+        polPath,
+        'version: "1"\nname: c2-prod\ndefault_action: deny\nrules:\n  - id: allow-gh\n    tool_or_route: github_list_issues\n    agent_role: finance-executor\n    action: allow\n',
+        'utf8',
+      );
+      const secret = 'cycle02-hmac-identity-secret-32bytes';
+      const adminTok = 'cycle02-admin-operator-secret-token';
+
+      // TB-01: Production guard WITHOUT --identity-secret MUST fail closed
+      const noAuthSpec = buildSpawnSpec(edition, opts, [
+        'guard', '--profile', 'production', '--policy', polPath,
+        '--upstream', `${baseUrl}/mcp`, '--allowed-upstream-hosts', '127.0.0.1',
+        '--port', String(await getFreePort()), '--data-dir', c2Dir,
+      ]);
+      const noAuthRes = await runCommandAsync(noAuthSpec.cmd, noAuthSpec.args, { timeoutMs: 8000 });
+      assert.notEqual(noAuthRes.code, 0, 'TB-01: production guard without --identity-secret MUST refuse startup');
+
+      // TB-02: Production HTTP guard WITHOUT --allowed-upstream-hosts MUST fail closed
+      const noHostSpec = buildSpawnSpec(edition, opts, [
+        'guard', '--profile', 'production', '--policy', polPath,
+        '--upstream', `${baseUrl}/mcp`, '--identity-secret', secret,
+        '--port', String(await getFreePort()), '--data-dir', c2Dir,
+      ]);
+      const noHostRes = await runCommandAsync(noHostSpec.cmd, noHostSpec.args, { timeoutMs: 8000 });
+      assert.notEqual(noHostRes.code, 0, 'TB-02: production HTTP guard without --allowed-upstream-hosts MUST refuse startup');
+
+      // TB-02: Offline air-gapped guard MUST reject non-loopback HTTP upstream
+      const nonLoopSpec = buildSpawnSpec(edition, opts, [
+        'guard', '--profile', 'production', '--offline', '--policy', polPath,
+        '--upstream', 'https://mcp.external.example/mcp', '--allowed-upstream-hosts', 'mcp.external.example',
+        '--identity-secret', secret, '--port', String(await getFreePort()), '--data-dir', c2Dir,
+      ]);
+      const nonLoopRes = await runCommandAsync(nonLoopSpec.cmd, nonLoopSpec.args, { timeoutMs: 8000 });
+      assert.notEqual(nonLoopRes.code, 0, 'TB-02: offline air-gapped guard MUST block non-loopback HTTP upstream');
+
+      // Start live Cycle 02 production guard
+      const gPort = await getFreePort();
+      const gSpec = buildSpawnSpec(edition, opts, [
+        'guard', '--profile', 'production', '--offline', '--policy', polPath,
+        '--upstream', `${baseUrl}/mcp`, '--allowed-upstream-hosts', '127.0.0.1',
+        '--identity-secret', secret, '--identity-issuer', 'c2-iss', '--identity-audience', 'c2-aud',
+        '--identity-max-ttl', '600', '--admin-token', adminTok,
+        '--port', String(gPort), '--data-dir', c2Dir,
+      ]);
+      const gProc = new ManagedProcess(gSpec.cmd, gSpec.args);
+      managedProcs.push(gProc);
+      await waitForPortOpen(gPort, gProc, 10000);
+      await sleep(150);
+      const gBase = `http://127.0.0.1:${gPort}`;
+
+      const signTok = (claims) => {
+        const p = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url');
+        const s = crypto.createHmac('sha256', secret).update(p, 'utf8').digest('base64url');
+        return `tbx_id_${p}.${s}`;
+      };
+      const nowSec = Math.floor(Date.now() / 1000);
+
+      // TB-05: Token missing exp rejected
+      const noExpRes = await httpJson(`${gBase}/mcp`, {
+        method: 'POST',
+        headers: { 'x-twinbox-identity-token': signTok({ agentId: 'fin-1', agentRole: 'finance-executor', iss: 'c2-iss', aud: 'c2-aud' }) },
+        body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'github_list_issues', arguments: { owner: 'acme', repo: 'web' } } },
+      });
+      assert.equal(noExpRes.json?.error?.code, -32001, `TB-05: token missing exp not blocked: ${noExpRes.text}`);
+
+      // TB-05: Valid short-lived scoped token succeeds, then fails immediately after admin revocation
+      const validTok = signTok({
+        agentId: 'fin-1', agentRole: 'finance-executor', iss: 'c2-iss', aud: 'c2-aud',
+        jti: 'jti_conf_rev_23', iat: nowSec, exp: nowSec + 300,
+      });
+      const okRes = await httpJson(`${gBase}/mcp`, {
+        method: 'POST',
+        headers: { 'x-twinbox-identity-token': validTok },
+        body: { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'github_list_issues', arguments: { owner: 'acme', repo: 'web' } } },
+      });
+      assert.ok(!okRes.json?.error, `Valid scoped token failed: ${okRes.text}`);
+
+      // Unauthenticated revoke MUST return 401
+      const unauthRev = await httpJson(`${gBase}/api/v1/tokens/revoke`, {
+        method: 'POST',
+        body: { jti: 'jti_conf_rev_23' },
+      });
+      assert.equal(unauthRev.status, 401, `Expected 401 on unauthenticated revoke, got ${unauthRev.status}`);
+
+      // Admin-authenticated revoke returns 200 and immediately invalidates token
+      const authRev = await httpJson(`${gBase}/api/v1/tokens/revoke`, {
+        method: 'POST',
+        headers: { 'x-twinbox-admin-token': adminTok },
+        body: { jti: 'jti_conf_rev_23', reason: 'test-revoked' },
+      });
+      assert.equal(authRev.status, 200, `Admin revoke failed: ${authRev.status} ${authRev.text}`);
+
+      const afterRev = await httpJson(`${gBase}/mcp`, {
+        method: 'POST',
+        headers: { 'x-twinbox-identity-token': validTok },
+        body: { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'github_list_issues', arguments: { owner: 'acme', repo: 'web' } } },
+      });
+      assert.equal(afterRev.json?.error?.code, -32001, `TB-05: revoked token was not blocked: ${afterRev.text}`);
+
+      await gProc.stop();
+      return 'missing auth/hosts & non-loopback offline fail-closed; missing-exp & revoked jti blocked (-32001)';
+    });
+
+    // 24. Cycle 02 TB-03 & TB-06: Primary SQLite Trace Privacy, 0600 DB & MCP Protocol Restrictions
+    await runCheck('24. Cycle 02 TB-03/06: Primary Trace Privacy, 0600 DB & MCP Method Gating', async () => {
+      const c2Dir = makeTempDir(`twinbox-${edition}-c2-priv-`);
+      tempDirs.push(c2Dir);
+      const polPath = path.join(c2Dir, 'prod.yaml');
+      fs.writeFileSync(
+        polPath,
+        [
+          'version: "1"',
+          'name: c2-priv',
+          'default_action: deny',
+          'rules:',
+          '  - id: allow-gh',
+          '    tool_or_route: github_list_issues',
+          '    action: allow',
+          '  - id: allow-public-doc',
+          '    tool_or_route: "mcp:resources/read"',
+          '    when: \'args.uri startsWith "docs://public/"\'',
+          '    action: allow',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+      const secret = 'cycle02-priv-identity-secret-32bytes';
+      const adminTok = 'cycle02-priv-admin-token-2026';
+      const gPort = await getFreePort();
+      const gSpec = buildSpawnSpec(edition, opts, [
+        'guard', '--profile', 'production', '--policy', polPath,
+        '--upstream', `${baseUrl}/mcp`, '--allowed-upstream-hosts', '127.0.0.1',
+        '--allowed-mcp-methods', 'initialize,ping,tools/list,tools/call,resources/read',
+        '--identity-secret', secret, '--admin-token', adminTok,
+        '--port', String(gPort), '--data-dir', c2Dir,
+      ]);
+      const gProc = new ManagedProcess(gSpec.cmd, gSpec.args);
+      managedProcs.push(gProc);
+      await waitForPortOpen(gPort, gProc, 10000);
+      await sleep(150);
+      const gBase = `http://127.0.0.1:${gPort}`;
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const p = Buffer.from(JSON.stringify({ agentId: 'fin-1', agentRole: 'finance-executor', jti: 'jti_24', iat: nowSec, exp: nowSec + 300 }), 'utf8').toString('base64url');
+      const s = crypto.createHmac('sha256', secret).update(p, 'utf8').digest('base64url');
+      const tok = `tbx_id_${p}.${s}`;
+
+      // Send call containing synthetic secret & PII
+      const synthStripe = ['sk', 'live', '51PrimaryTraceConf2499999'].join('_');
+      await httpJson(`${gBase}/mcp`, {
+        method: 'POST',
+        headers: { 'x-twinbox-identity-token': tok },
+        body: {
+          jsonrpc: '2.0', id: 1, method: 'tools/call',
+          params: { name: 'github_list_issues', arguments: { owner: 'acme', repo: 'web', full_name: 'Alice Private', note: synthStripe } },
+        },
+      });
+
+      // TB-03: Unauthenticated /api/v1/traces MUST return 401; authenticated returns scrubbed traces (zero raw secrets!)
+      const unauthTr = await httpJson(`${gBase}/api/v1/traces`);
+      assert.equal(unauthTr.status, 401, `Expected 401 on unauthenticated /api/v1/traces, got ${unauthTr.status}`);
+      const authTr = await httpJson(`${gBase}/api/v1/traces`, { headers: { 'x-twinbox-admin-token': adminTok } });
+      assert.equal(authTr.status, 200);
+      assert.ok(!authTr.text.includes(synthStripe), 'TB-03: raw Stripe secret leaked into primary SQLite traces!');
+      assert.ok(!authTr.text.includes('Alice Private'), 'TB-03: raw full_name PII leaked into primary SQLite traces!');
+
+      // Verify state.db has 0600 permissions
+      const dbPath = path.join(c2Dir, 'sandboxes', 'default', 'state.db');
+      assert.equal(fs.statSync(dbPath).mode & 0o777, 0o600, 'TB-03: state.db must have 0600 permissions');
+
+      // TB-06: Disallowed MCP method & unauthorized resources/read MUST be blocked (-32001); tools/list still allowed
+      const badMeth = await httpJson(`${gBase}/mcp`, {
+        method: 'POST',
+        headers: { 'x-twinbox-identity-token': tok },
+        body: { jsonrpc: '2.0', id: 2, method: 'sampling/createMessage', params: {} },
+      });
+      assert.equal(badMeth.json?.error?.code, -32001, `TB-06: disallowed MCP method not blocked: ${badMeth.text}`);
+
+      const badRes = await httpJson(`${gBase}/mcp`, {
+        method: 'POST',
+        headers: { 'x-twinbox-identity-token': tok },
+        body: { jsonrpc: '2.0', id: 3, method: 'resources/read', params: { uri: 'file:///etc/shadow' } },
+      });
+      assert.equal(badRes.json?.error?.code, -32001, `TB-06: unauthorized resources/read not blocked: ${badRes.text}`);
+
+      const listTools = await httpJson(`${gBase}/mcp`, {
+        method: 'POST',
+        headers: { 'x-twinbox-identity-token': tok },
+        body: { jsonrpc: '2.0', id: 4, method: 'tools/list', params: {} },
+      });
+      assert.ok(!listTools.json?.error && Array.isArray(listTools.json?.result?.tools), `Allowed tools/list failed: ${listTools.text}`);
+
+      await gProc.stop();
+      return 'primary traces scrubbed & 401-gated, state.db=0600, disallowed MCP methods & resources/read blocked';
+    });
+
+    // 25. Cycle 02 TB-04 & TB-07: Post-Approval Spend Cap Integrity & Verifiable Retention Purge
+    await runCheck('25. Cycle 02 TB-04/07: Post-Approval Budget Cap & Verifiable Retention Purge', async () => {
+      await httpJson(`${baseUrl}/api/v1/policies`, {
+        method: 'PUT',
+        body: { yaml: 'version: "1"\nname: open\ndefault_action: allow\nrules: []\n' },
+      });
+      const chRes = await httpJson(`${baseUrl}/twins/stripe/v1/charges`, {
+        method: 'POST',
+        body: { amount: 50000, currency: 'usd', description: 'TB-04 approval cap charge' },
+      });
+      const chId = chRes.json?.id;
+      assert.ok(chId);
+
+      const c2Dir = makeTempDir(`twinbox-${edition}-c2-appr-`);
+      tempDirs.push(c2Dir);
+      const polPath = path.join(c2Dir, 'appr-cap.yaml');
+      fs.writeFileSync(
+        polPath,
+        [
+          'version: "1"',
+          'name: approval-cap',
+          'default_action: deny',
+          'rules:',
+          '  - id: approve-refund',
+          '    tool_or_route: stripe_create_refund',
+          '    when: "args.amount >= 3000"',
+          '    action: require_approval',
+          '  - id: cap-100',
+          '    tool_or_route: stripe_create_refund',
+          '    budget:',
+          '      field: args.amount',
+          '      max_total: 10000',
+          '      window_seconds: 3600',
+          '      scope: workflow',
+          '    action: deny',
+          '    message: "Approved spend still cannot exceed $100 cap"',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+      const secret = 'cycle02-appr-identity-secret-32bytes';
+      const adminTok = 'cycle02-appr-admin-token-2026';
+      const gPort = await getFreePort();
+      const gSpec = buildSpawnSpec(edition, opts, [
+        'guard', '--profile', 'production', '--policy', polPath,
+        '--upstream', `${baseUrl}/mcp`, '--allowed-upstream-hosts', '127.0.0.1',
+        '--identity-secret', secret, '--admin-token', adminTok,
+        '--port', String(gPort), '--data-dir', c2Dir,
+      ]);
+      const gProc = new ManagedProcess(gSpec.cmd, gSpec.args);
+      managedProcs.push(gProc);
+      await waitForPortOpen(gPort, gProc, 10000);
+      await sleep(150);
+      const gBase = `http://127.0.0.1:${gPort}`;
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const p = Buffer.from(JSON.stringify({ agentId: 'fin-1', agentRole: 'finance-executor', workflowId: 'wf-ap', jti: 'jti_25', iat: nowSec, exp: nowSec + 300 }), 'utf8').toString('base64url');
+      const s = crypto.createHmac('sha256', secret).update(p, 'utf8').digest('base64url');
+      const tok = `tbx_id_${p}.${s}`;
+
+      const approvePending = async () => {
+        for (let i = 0; i < 40; i++) {
+          await sleep(40);
+          const list = await httpJson(`${gBase}/api/v1/approvals`, { headers: { 'x-twinbox-admin-token': adminTok } });
+          const pending = (list.json?.approvals || []).find((a) => a.status === 'pending');
+          if (pending) {
+            await httpJson(`${gBase}/api/v1/approvals/${pending.id}/resolve`, {
+              method: 'POST',
+              headers: { 'x-twinbox-admin-token': adminTok },
+              body: { decision: 'approve', reason: 'operator-ok' },
+            });
+            return;
+          }
+        }
+      };
+
+      // Call #1 ($60): approved -> reserves $60 & succeeds
+      const call1P = httpJson(`${gBase}/mcp`, {
+        method: 'POST',
+        headers: { 'x-twinbox-identity-token': tok, 'x-twinbox-idempotency-key': 'ap-1' },
+        body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'stripe_create_refund', arguments: { charge: chId, amount: 6000 } } },
+      });
+      await approvePending();
+      const res1 = await call1P;
+      assert.ok(!res1.json?.error, `TB-04: 1st approved $60 refund failed: ${res1.text}`);
+
+      // Call #2 ($60 -> $120 > $100): even when approved, post-approval budget check MUST BLOCK (-32001)!
+      const call2P = httpJson(`${gBase}/mcp`, {
+        method: 'POST',
+        headers: { 'x-twinbox-identity-token': tok, 'x-twinbox-idempotency-key': 'ap-2' },
+        body: { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'stripe_create_refund', arguments: { charge: chId, amount: 6000 } } },
+      });
+      await approvePending();
+      const res2 = await call2P;
+      assert.equal(res2.json?.error?.code, -32001, `TB-04: 2nd approved $60 refund bypassed $100 cap: ${res2.text}`);
+      await gProc.stop();
+
+      // TB-07: Verifiable retention purge via CLI `twinbox retention purge`
+      const shadowPath = path.join(c2Dir, 'ret-test.jsonl');
+      const expiredRec = JSON.stringify({
+        timestamp: '2025-01-01T00:00:00Z',
+        expiresAt: '2025-01-08T00:00:00Z',
+        protocol: 'mcp',
+        tool: 'slack_post_message',
+        arguments: { channel: 'ops', text: 'expired' },
+        response: {},
+        statusCode: 200,
+        policyDecision: 'allow',
+        policyRuleId: '',
+        redactions: 0,
+        pseudonyms: 0,
+      });
+      const freshRec = JSON.stringify({
+        timestamp: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 7 * 86400000).toISOString(),
+        protocol: 'mcp',
+        tool: 'slack_post_message',
+        arguments: { channel: 'ops', text: 'fresh' },
+        response: {},
+        statusCode: 200,
+        policyDecision: 'allow',
+        policyRuleId: '',
+        redactions: 0,
+        pseudonyms: 0,
+      });
+      fs.writeFileSync(shadowPath, `${expiredRec}\n${freshRec}\n`, { encoding: 'utf8', mode: 0o600 });
+
+      const purgeSpec = buildSpawnSpec(edition, opts, [
+        'retention', 'purge', '--shadow', shadowPath, '--data-dir', c2Dir, '--days', '7',
+      ]);
+      const purgeRes = await runCommandAsync(purgeSpec.cmd, purgeSpec.args, { timeoutMs: 10000 });
+      assert.equal(purgeRes.code, 0, `retention purge failed: ${purgeRes.stdout}\n${purgeRes.stderr}`);
+      const purgeJson = JSON.parse(purgeRes.stdout);
+      assert.equal(purgeJson.shadow?.removed, 1, `Expected 1 expired shadow record removed: ${purgeRes.stdout}`);
+      assert.equal(purgeJson.shadow?.kept, 1, `Expected 1 fresh shadow record kept: ${purgeRes.stdout}`);
+      assert.equal(fs.statSync(shadowPath).mode & 0o777, 0o600, 'Expected 0600 permissions preserved after purge');
+
+      return 'post-approval $120>$100 cap blocked (-32001); CLI retention purge removed 1 expired & kept 1 fresh (0600)';
     });
   } finally {
     for (const proc of managedProcs) {

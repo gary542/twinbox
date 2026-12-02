@@ -379,26 +379,24 @@ flowchart LR
     Scenario --> Replay["twinbox run (Offline CI Regression PASS)"]
 ```
 
-### 2.14 Enterprise Security Hardening — Gates A, B & C
+### 2.14 Enterprise Security Hardening — Cycle 01 (Gates A/B/C) & Cycle 02 (`TB-01`–`TB-07`)
 
-Implemented identically across both TypeScript and Go editions to harden enterprise trust boundaries before production deployment:
-- **Gate A — Fail-Closed Production Policy & Authenticated Identity Isolation:**
-  - `--profile production` (`TWINBOX_PROFILE=production`) refuses startup on missing, empty, or malformed policies, unknown actions, or invalid regexes, defaults omitted `default_action` to `deny`, and fails closed on runtime eval errors.
-  - HMAC-SHA256 `X-TwinBox-Identity-Token` authentication (`--identity-secret --require-signed-identity`) verifies `agentId`, `agentRole`, `delegatorRole`, `allowedDelegators`, `workflowId`, and `exp` in constant time, rejecting spoofed plaintext `X-TwinBox-*` headers (`-32001`).
-  - `--allowed-upstream-hosts` blocks unapproved HTTP egress targets; `--upstream-auth-header` injects upstream credentials solely on the guard->upstream hop; `--offline` / `TWINBOX_OFFLINE=1` hard-blocks all outbound Cloud/Studio calls.
-- **Gate B — Attestation Trust Rings, Durable SQLite Budgets & Shadow Minimization:**
-  - Ed25519 verification decodes `payloadB64` as the authoritative payload, rejects ANY tampered outer display field, distinguishes `trusted-issuer` vs `self-attested`, enforces `expiresAt`, and supports key rotation via `--trusted-key <k1,k2>` + `--require-trusted-issuer`.
-  - Spend budgets persist in SQLite `budget_ledger` with atomic `BEGIN IMMEDIATE` transactions (`PRAGMA busy_timeout = 5000`), surviving restarts and concurrent instances, deduplicating `X-TwinBox-Idempotency-Key` retries, and supporting rollback on upstream failure (`release_on_upstream_error: true`).
-  - Shadow recording enforces `0o600` file permissions (`0o700` dir), scrubs phones/IPv4/IPv6/JWT/Bearer/PEM/sensitive keys, and supports `--shadow-allow-fields` + `--shadow-omit-responses` + `--shadow-retention-days`.
-- **Gate C — Coverage Matrix & Private Deployment Docs:** See [`docs/ASSURANCE_COVERAGE_AND_EVIDENCE.md`](./ASSURANCE_COVERAGE_AND_EVIDENCE.md) and [`docs/PRIVATE_DEPLOYMENT_HARDENING.md`](./PRIVATE_DEPLOYMENT_HARDENING.md).
+Implemented identically across both TypeScript and Go editions to make production safeguards mandatory and protect private data end-to-end:
+- **Mandatory Production Auth & Token Lifecycle (`TB-01`, `TB-05`):** `--profile production` forces signed identity authentication and refuses startup without `--identity-secret` (`>= 16` chars). Enforces finite short-lived `exp` (`--identity-max-ttl`, default `3600s`), `iss`/`aud` scoping, and durable SQLite `jti` revocation (`revoked_tokens`, `POST /api/v1/tokens/revoke`).
+- **Network Containment (`TB-02`):** `--profile production` mandates `--allowed-upstream-hosts` for HTTP upstreams; `--offline` (air-gapped) restricts HTTP upstreams strictly to loopback (`127.0.0.1`/`::1`/`localhost`) and strips proxy env vars from stdio child processes; HTTP 3xx redirects are blocked (`redirect: "manual"` / Go `CheckRedirect`).
+- **Primary Trace Privacy & Admin Auth (`TB-03`):** Production guard scrubs primary SQLite `traces`, SSE `EventBus` events, and approval queue arguments BEFORE persistence; enforces `0o600` on `state.db` (`0o700` dirs); protects `/api/v1/*` operator endpoints (`401` unless valid `--admin-token` or signed `admin`/`operator` role).
+- **Financial Approval Integrity (`TB-04`):** Approval-required calls re-evaluate current policy (`approved: true`) and atomically reserve SQLite `BEGIN IMMEDIATE` budgets AFTER approval and BEFORE forwarding upstream; idempotency keys are canonically scoped to `sha256(agentId|operation|delta|rawKey)`; uncertain transport failures mark reservations `'uncertain'` so caps remain held.
+- **MCP Protocol Restrictions (`TB-06`):** Production guard enforces an explicit `--allowed-mcp-methods` allowlist and evaluates policy-gated `resources/*` and `prompts/*` calls through `policy.yaml` (`mcp:<method>`), blocking unknown/unauthorized methods (`-32001`).
+- **Recursive Allowlists, Retention & Attestation Trust (`TB-07`, Cycle 01):** Recursive dot-path `--shadow-allow-fields` omits unlisted nested fields; `twinbox retention purge` / `POST /api/v1/retention/purge` verifiably deletes expired shadow records (preserving `0o600` perms) and SQLite traces; Ed25519 verification enforces trusted key-rings, expiry, and full-field signed-payload tamper checks.
+- **Assurance & Deployment Docs:** See [`docs/ASSURANCE_COVERAGE_AND_EVIDENCE.md`](./ASSURANCE_COVERAGE_AND_EVIDENCE.md) and [`docs/PRIVATE_DEPLOYMENT_HARDENING.md`](./PRIVATE_DEPLOYMENT_HARDENING.md).
 
 ```mermaid
 flowchart LR
-    Agent["Agent (Restricted Network)"] -->|"X-TwinBox-Identity-Token\n+ Idempotency Key"| Guard["twinbox guard --profile production --offline"]
-    Guard -->|"HMAC-SHA256 Verify"| Policy["Fail-Closed Policy Engine\n(default_action: deny)"]
-    Policy -->|"BEGIN IMMEDIATE"| Budget[("SQLite budget_ledger\n(Restart & Concurrency Safe)")]
-    Guard -->|"Egress Allowlist +\nGuard-Only Upstream Auth"| Upstream["Approved Internal MCP Server"]
-    Guard -.->|"Opt-In 0600 Allowlist"| Shadow["Minimized shadow.jsonl"]
+    Agent["Agent (Restricted Network)"] -->|"Short-Lived Signed Token\n+ Scoped Idempotency Key"| Guard["twinbox guard --profile production --offline"]
+    Guard -->|"HMAC + exp + iss/aud\n+ SQLite jti Revocation"| Proto["MCP Method Allowlist\n+ Resource Policy Gate"]
+    Proto -->|"Deny / Post-Approval Re-Eval\n+ BEGIN IMMEDIATE"| Budget[("SQLite state.db (0600)\nbudget_ledger + revoked_tokens\n+ Scrubbed traces")]
+    Guard -->|"Loopback/Allowlist +\nNo-Redirect + Guard Auth"| Upstream["Approved Upstream MCP"]
+    Guard -.->|"Opt-In 0600 Recursive Allowlist"| Shadow["shadow.jsonl + retention purge"]
 ```
 
 ---
@@ -411,12 +409,12 @@ All unit tests, security hardening regression suites, builds, cross-edition blac
 
 | Suite | Target / Runtime | Result | Key Metrics |
 |---|---|---|---|
-| TypeScript Unit & Hardening Tests (`npm test`) | `packages/ts-{core,cli,sdk}` (`vitest@5.1.2`) | **22/22 PASSED** (7/7 files) | Includes `security-hardening.test.ts` (all 5 Gates A/B pillars) |
+| TypeScript Unit & Hardening Tests (`npm test`) | `packages/ts-{core,cli,sdk}` (`vitest@5.1.2`) | **23/23 PASSED** (7/7 files) | Covers Cycle 01 + Cycle 02 (`TB-01` through `TB-07`) |
 | Web Studio Production Build | `web-studio/` (`react@19.3.1`, `vite@8.4.0`, incl. `ArenaView.tsx`) | **0 TS/Vite Errors** | Embedded into Go binary via `//go:embed` |
-| Go Unit & Hardening Tests (`CGO_ENABLED=0 go test ./...`) | `go/internal/*` (`go1.27.4 darwin/arm64`) | **11/11 Packages PASSED** | Pure Go, zero CGO; includes `policy`, `cert`, `shadow`, `guard` hardening tests |
-| Black-Box Conformance (`--target=ts`) | Edition 1 (`runtime=node`, `edition=ts-node`) | **22/22 PASSED** | `snapshot=1ms`, `reset=2ms`; Gates A/B/C checks #20–#22 PASS |
-| Black-Box Conformance (`--target=go`) | Edition 3 (`runtime=go`, `edition=go-binary`) | **22/22 PASSED** | `snapshot=5ms`, `reset=5ms`; Gates A/B/C checks #20–#22 PASS |
-| Cross-Edition Parity Check (`--target=both`) | TS vs Go side-by-side | **100% MATCH** | **0 discrepancies** across all 22 checks |
+| Go Unit & Hardening Tests (`CGO_ENABLED=0 go test ./...`) | `go/internal/*` (`go1.27.4 darwin/arm64`) | **11/11 Packages PASSED** | Pure Go, zero CGO; covers `TB-01` through `TB-07` natively |
+| Black-Box Conformance (`--target=ts`) | Edition 1 (`runtime=node`, `edition=ts-node`) | **25/25 PASSED** | `snapshot=1ms`, `reset=2ms`; Cycle 02 checks #23–#25 PASS |
+| Black-Box Conformance (`--target=go`) | Edition 3 (`runtime=go`, `edition=go-binary`) | **25/25 PASSED** | `snapshot=6ms`, `reset=8ms`; Cycle 02 checks #23–#25 PASS |
+| Cross-Edition Parity Check (`--target=both`) | TS vs Go side-by-side | **100% MATCH** | **0 discrepancies** across all 25 checks |
 | Live TwinBox Cloud E2E (`e2e-wrangler.mjs`) | Cloudflare Workers + D1 + SQLite DOs + TS/Go CLIs | **12/12 PASSED** | All 5 Enterprise Twins (`1ms` reset), 3-way Ed25519 interop, Air-Gapped Frontier license |
 | Security & Dependency Audit (`npm audit`) | OSS root + `web-studio` + Cloud root + `dashboard` | **0 Vulnerabilities** | `ws@8.23.1` override cleared Dependabot alert #1 |
 

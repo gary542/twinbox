@@ -43,12 +43,30 @@ npm test
 # 2. Clean build & unit/hardening tests (Go zero-CGO single binary)
 cd go && CGO_ENABLED=0 go test -count=1 ./... && CGO_ENABLED=0 go build -o bin/twinbox ./cmd/twinbox && cd ..
 
-# 3. Cross-edition black-box parity suite (22 checks across TS AND Go)
+# 3. Cross-Edition Black-Box Parity Suite (25 checks across TS AND Go)
 node conformance/run-conformance.mjs --target=both
 
 # 4. Dependency vulnerability audit (zero vulnerabilities across all package trees)
 npm audit && npm --prefix web-studio audit
 ```
+
+### Cycle 02 Security Hardening Verification Evidence (Node.js `v23.3.0` / Go `1.27.4 darwin/arm64`)
+
+| Finding ID | Priority | Control Verified | TS Native Test | Go Native Test | Black-Box Conformance | Measured Result |
+|---|---|---|---|---|---|---|
+| **TB-01** | P1 | Mandatory `--identity-secret` in `production`; unsigned rejected | `security-hardening.test.ts` | `guard/hardening_test.go` | Check `#20`, `#23` | **PASS (TS & Go)** |
+| **TB-02** | P1 | Mandatory `--allowed-upstream-hosts`, loopback-only `--offline`, HTTP 3xx redirect block, child env strip | `security-hardening.test.ts` | `guard/hardening_test.go` | Check `#20`, `#23` | **PASS (TS & Go)** |
+| **TB-03** | P1 | Primary SQLite `traces` & SSE & approval args scrubbed; `state.db` `0o600`; `/api/v1/*` `401`-gated | `security-hardening.test.ts` | `guard/hardening_test.go` | Check `#24` | **PASS (TS & Go)** |
+| **TB-04** | P1 | Post-approval policy re-eval + atomic budget reservation; principal+op+delta scoped retries; uncertain hold | `security-hardening.test.ts` | `policy/hardening_test.go`, `guard/hardening_test.go` | Check `#21`, `#25` | **PASS (TS & Go)** |
+| **TB-05** | P2 | Mandatory finite short-lived `exp`/`maxTtl`, `iss`/`aud` checks, SQLite `jti` revocation (`POST /api/v1/tokens/revoke`) | `security-hardening.test.ts` | `policy/hardening_test.go`, `guard/hardening_test.go` | Check `#23` | **PASS (TS & Go)** |
+| **TB-06** | P2 | Production MCP method allowlist (`--allowed-mcp-methods`) + policy-gated `resources/*` & `prompts/*` | `security-hardening.test.ts` | `guard/hardening_test.go` | Check `#24` | **PASS (TS & Go)** |
+| **TB-07** | P2 | Recursive dot-path `--shadow-allow-fields` + verifiable atomic purge (`twinbox retention purge`, `0o600` preserved) | `security-hardening.test.ts` | `shadow/shadow_test.go` | Check `#22`, `#25` | **PASS (TS & Go)** |
+
+**Latest Clean-Build Totals:**
+- TypeScript (`npm test`): **7/7 files, 23/23 tests PASSED** (`1.56s`)
+- Go (`CGO_ENABLED=0 go test -count=1 ./...`): **11/11 packages PASSED**
+- Cross-Edition Conformance (`--target=both`): **TS 25/25 PASS (`snapshot=1ms`, `reset=2ms`) & Go 25/25 PASS (`snapshot=6ms`, `reset=8ms`) — 100% MATCH**
+- TwinBox Cloud Live Wrangler E2E (`node test/e2e-wrangler.mjs`): **5/5 unit + 12/12 live E2E PASS**
 
 ### Benchmark Methodology (`twinbox arena` & Snapshot Latency)
 - **Snapshot / Reset Latency:** Measured wall-clock round-trip HTTP time on loopback (`127.0.0.1`) during Conformance Check #6 (`POST /snapshot` with `PRAGMA wal_checkpoint(TRUNCATE)` and `POST /reset` atomic file swap). Results vary by disk I/O and DB size and are reported per-run in the conformance summary.

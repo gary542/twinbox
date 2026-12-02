@@ -207,6 +207,12 @@ CREATE TABLE IF NOT EXISTS budget_ledger (
 
 CREATE INDEX IF NOT EXISTS idx_budget_ledger_key_ts ON budget_ledger(ledger_key, ts_ms);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_budget_ledger_req ON budget_ledger(ledger_key, request_id) WHERE request_id != '';
+
+CREATE TABLE IF NOT EXISTS revoked_tokens (
+  jti TEXT PRIMARY KEY,
+  revoked_at_ms INTEGER NOT NULL,
+  reason TEXT NOT NULL DEFAULT ''
+);
 `
 
 // Trace represents a recorded HTTP, MCP, or GraphQL call trace.
@@ -294,15 +300,16 @@ func Open(dataDir, sandboxID string) (*Store, error) {
 		dataDir:   dataDir,
 		sandboxID: sandboxID,
 	}
-	if err := os.MkdirAll(s.SnapshotsDir(), 0o755); err != nil {
+	if err := os.MkdirAll(s.SnapshotsDir(), 0o700); err != nil {
 		return nil, fmt.Errorf("create snapshots dir: %w", err)
 	}
-	if err := os.MkdirAll(s.TwinsDir(), 0o755); err != nil {
+	if err := os.MkdirAll(s.TwinsDir(), 0o700); err != nil {
 		return nil, fmt.Errorf("create twins dir: %w", err)
 	}
 	if err := s.openDBLocked(); err != nil {
 		return nil, err
 	}
+	_ = os.Chmod(s.DBPath(), 0o600)
 	return s, nil
 }
 
@@ -1021,12 +1028,12 @@ func (s *Store) GetBudgetUsage(ledgerKey string, windowSeconds float64, nowMs in
 	if windowSeconds > 0 {
 		cutoff := nowMs - int64(windowSeconds*1000)
 		err = s.db.QueryRow(
-			"SELECT COALESCE(SUM(amount), 0), COUNT(*) FROM budget_ledger WHERE ledger_key = ? AND status IN ('reserved', 'committed') AND ts_ms >= ?",
+			"SELECT COALESCE(SUM(amount), 0), COUNT(*) FROM budget_ledger WHERE ledger_key = ? AND status IN ('reserved', 'committed', 'uncertain') AND ts_ms >= ?",
 			ledgerKey, cutoff,
 		).Scan(&used, &cnt)
 	} else {
 		err = s.db.QueryRow(
-			"SELECT COALESCE(SUM(amount), 0), COUNT(*) FROM budget_ledger WHERE ledger_key = ? AND status IN ('reserved', 'committed')",
+			"SELECT COALESCE(SUM(amount), 0), COUNT(*) FROM budget_ledger WHERE ledger_key = ? AND status IN ('reserved', 'committed', 'uncertain')",
 			ledgerKey,
 		).Scan(&used, &cnt)
 	}
@@ -1061,7 +1068,7 @@ func (s *Store) TryReserveBudgets(items []BudgetCheckItem, nowMs int64, requestI
 		for _, item := range items {
 			var existingID int64
 			err := s.db.QueryRow(
-				"SELECT id FROM budget_ledger WHERE ledger_key = ? AND request_id = ? AND status IN ('reserved', 'committed') LIMIT 1",
+				"SELECT id FROM budget_ledger WHERE ledger_key = ? AND request_id = ? AND status IN ('reserved', 'committed', 'uncertain') LIMIT 1",
 				item.LedgerKey, cleanReqID,
 			).Scan(&existingID)
 			if err == sql.ErrNoRows {
@@ -1088,12 +1095,12 @@ func (s *Store) TryReserveBudgets(items []BudgetCheckItem, nowMs int64, requestI
 		if item.WindowSeconds > 0 {
 			cutoff := nowMs - int64(item.WindowSeconds*1000)
 			err = s.db.QueryRow(
-				"SELECT COALESCE(SUM(amount), 0) FROM budget_ledger WHERE ledger_key = ? AND status IN ('reserved', 'committed') AND ts_ms >= ?",
+				"SELECT COALESCE(SUM(amount), 0) FROM budget_ledger WHERE ledger_key = ? AND status IN ('reserved', 'committed', 'uncertain') AND ts_ms >= ?",
 				item.LedgerKey, cutoff,
 			).Scan(&used)
 		} else {
 			err = s.db.QueryRow(
-				"SELECT COALESCE(SUM(amount), 0) FROM budget_ledger WHERE ledger_key = ? AND status IN ('reserved', 'committed')",
+				"SELECT COALESCE(SUM(amount), 0) FROM budget_ledger WHERE ledger_key = ? AND status IN ('reserved', 'committed', 'uncertain')",
 				item.LedgerKey,
 			).Scan(&used)
 		}
@@ -1154,7 +1161,28 @@ func (s *Store) RollbackBudgetRequest(requestID string) (int64, error) {
 		return 0, fmt.Errorf("storage database is closed")
 	}
 	res, err := s.db.Exec(
-		"UPDATE budget_ledger SET status = 'rolled_back' WHERE request_id = ? AND status IN ('reserved', 'committed')",
+		"UPDATE budget_ledger SET status = 'rolled_back' WHERE request_id = ? AND status IN ('reserved', 'committed', 'uncertain')",
+		clean,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// MarkBudgetUncertain marks active budget entries for requestID as uncertain (still held against caps).
+func (s *Store) MarkBudgetUncertain(requestID string) (int64, error) {
+	clean := strings.TrimSpace(requestID)
+	if clean == "" {
+		return 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return 0, fmt.Errorf("storage database is closed")
+	}
+	res, err := s.db.Exec(
+		"UPDATE budget_ledger SET status = 'uncertain' WHERE request_id = ? AND status IN ('reserved', 'committed')",
 		clean,
 	)
 	if err != nil {
@@ -1172,6 +1200,67 @@ func (s *Store) ResetBudgets() error {
 	}
 	_, err := s.db.Exec("DELETE FROM budget_ledger;")
 	return err
+}
+
+// RevokeToken persists a revoked token jti in SQLite (TB-05).
+func (s *Store) RevokeToken(jti, reason string) error {
+	clean := strings.TrimSpace(jti)
+	if clean == "" {
+		return nil
+	}
+	if reason == "" {
+		reason = "revoked"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return fmt.Errorf("storage database is closed")
+	}
+	_, err := s.db.Exec(
+		"INSERT OR REPLACE INTO revoked_tokens (jti, revoked_at_ms, reason) VALUES (?, ?, ?)",
+		clean, time.Now().UnixMilli(), reason,
+	)
+	return err
+}
+
+// IsTokenRevoked checks whether jti exists in revoked_tokens (TB-05).
+func (s *Store) IsTokenRevoked(jti string) bool {
+	clean := strings.TrimSpace(jti)
+	if clean == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return false
+	}
+	var found string
+	err := s.db.QueryRow("SELECT jti FROM revoked_tokens WHERE jti = ? LIMIT 1", clean).Scan(&found)
+	return err == nil && found != ""
+}
+
+// PurgeExpiredTraces removes traces older than retentionDays and returns removed/kept counts (TB-07).
+func (s *Store) PurgeExpiredTraces(retentionDays float64, nowMs int64) (int64, int64, error) {
+	if retentionDays < 0 {
+		retentionDays = 7
+	}
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	cutoff := nowMs - int64(retentionDays*86400000)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return 0, 0, fmt.Errorf("storage database is closed")
+	}
+	res, err := s.db.Exec("DELETE FROM traces WHERE timestamp_ms < ?", cutoff)
+	if err != nil {
+		return 0, 0, err
+	}
+	removed, _ := res.RowsAffected()
+	var kept int64
+	_ = s.db.QueryRow("SELECT COUNT(*) FROM traces").Scan(&kept)
+	return removed, kept, nil
 }
 
 func copyFile(src, dst string) error {

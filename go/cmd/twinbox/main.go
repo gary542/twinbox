@@ -66,6 +66,7 @@ func main() {
 		newLicenseCmd(),
 		newArenaCmd(),
 		newImportShadowCmd(),
+		newRetentionCmd(),
 	)
 
 	if err := rootCmd.Execute(); err != nil {
@@ -396,9 +397,11 @@ func newCompileCmd() *cobra.Command {
 
 func newGuardCmd() *cobra.Command {
 	var policyPath, profile, upstream, dataDir, studioURL, recordShadow string
-	var identitySecret, allowedHostsCSV, upstreamAuthHeader, shadowAllowFieldsCSV string
+	var identitySecret, identityIssuer, identityAudience, adminToken string
+	var allowedHostsCSV, allowedMethodsCSV, upstreamAuthHeader, shadowAllowFieldsCSV string
 	var port, shadowRetentionDays int
-	var stdio, requireSignedIdentity, offline, shadowOmitResponses bool
+	var identityMaxTTL int64
+	var stdio, requireSignedIdentity, offline, shadowOmitResponses, scrubTraces bool
 
 	splitCSV := func(raw string) []string {
 		if strings.TrimSpace(raw) == "" {
@@ -421,6 +424,10 @@ func newGuardCmd() *cobra.Command {
 			if upstream == "" {
 				return fmt.Errorf("--upstream is required")
 			}
+			var scrubPtr *bool
+			if cmd.Flags().Changed("scrub-traces") {
+				scrubPtr = &scrubTraces
+			}
 			proxy, err := guard.NewProxy(guard.Options{
 				PolicyPath:            policyPath,
 				Profile:               profile,
@@ -433,9 +440,15 @@ func newGuardCmd() *cobra.Command {
 				ShadowAllowFields:     splitCSV(shadowAllowFieldsCSV),
 				ShadowOmitResponses:   shadowOmitResponses,
 				ShadowRetentionDays:   shadowRetentionDays,
+				ScrubTraces:           scrubPtr,
 				IdentitySecret:        identitySecret,
 				RequireSignedIdentity: requireSignedIdentity,
+				IdentityMaxTTLSeconds: identityMaxTTL,
+				IdentityIssuer:        identityIssuer,
+				IdentityAudience:      identityAudience,
+				AdminToken:            adminToken,
 				AllowedUpstreamHosts:  splitCSV(allowedHostsCSV),
+				AllowedMcpMethods:     splitCSV(allowedMethodsCSV),
 				UpstreamAuthHeader:    upstreamAuthHeader,
 				Offline:               offline,
 			})
@@ -461,15 +474,21 @@ func newGuardCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&stdio, "stdio", false, "Run guard proxy over stdio JSON-RPC")
 	cmd.Flags().StringVar(&dataDir, "data-dir", defaultDataDir(), "TwinBox data directory")
 	cmd.Flags().StringVar(&studioURL, "studio-url", "", "Optional TwinBox Studio URL")
-	cmd.Flags().StringVar(&identitySecret, "identity-secret", "", "HMAC-SHA256 secret for verifying X-TwinBox-Identity-Token")
-	cmd.Flags().BoolVar(&requireSignedIdentity, "require-signed-identity", false, "Reject unsigned/spoofed X-TwinBox-* headers")
-	cmd.Flags().StringVar(&allowedHostsCSV, "allowed-upstream-hosts", "", "Comma-separated allowlist of permitted HTTP upstream hostnames")
+	cmd.Flags().StringVar(&identitySecret, "identity-secret", "", "HMAC-SHA256 secret (>= 16 chars) for verifying X-TwinBox-Identity-Token (mandatory in production)")
+	cmd.Flags().BoolVar(&requireSignedIdentity, "require-signed-identity", false, "Reject unsigned/spoofed X-TwinBox-* headers (forced true in production)")
+	cmd.Flags().StringVar(&identityIssuer, "identity-issuer", "", "Expected token issuer claim (iss)")
+	cmd.Flags().StringVar(&identityAudience, "identity-audience", "", "Expected token audience claim (aud)")
+	cmd.Flags().Int64Var(&identityMaxTTL, "identity-max-ttl", 3600, "Maximum allowed identity token TTL in seconds")
+	cmd.Flags().StringVar(&adminToken, "admin-token", "", "Operator/admin token protecting guard /api/v1/* endpoints in production")
+	cmd.Flags().StringVar(&allowedHostsCSV, "allowed-upstream-hosts", "", "Comma-separated allowlist of permitted HTTP upstream hostnames (mandatory in production)")
+	cmd.Flags().StringVar(&allowedMethodsCSV, "allowed-mcp-methods", "", "Comma-separated allowlist of permitted MCP methods in production")
 	cmd.Flags().StringVar(&upstreamAuthHeader, "upstream-auth-header", "", "Credential header injected only on the guard->upstream hop (Name: Value)")
-	cmd.Flags().BoolVar(&offline, "offline", false, "Disable all outbound studio/cloud egress calls")
+	cmd.Flags().BoolVar(&offline, "offline", false, "Air-gapped mode: loopback/stdio upstreams only & zero outbound cloud/studio calls")
+	cmd.Flags().BoolVar(&scrubTraces, "scrub-traces", false, "Scrub primary SQLite traces (enabled by default in production)")
 	cmd.Flags().StringVar(&recordShadow, "record-shadow", "", "Record scrubbed shadow traffic to a 0600 JSONL file (opt-in)")
-	cmd.Flags().StringVar(&shadowAllowFieldsCSV, "shadow-allow-fields", "", "Schema-aware allowlist of argument fields retained in shadow recordings")
-	cmd.Flags().BoolVar(&shadowOmitResponses, "shadow-omit-responses", false, "Drop upstream response bodies from shadow recordings")
-	cmd.Flags().IntVar(&shadowRetentionDays, "shadow-retention-days", 7, "Retention window (days) stamped on shadow records")
+	cmd.Flags().StringVar(&shadowAllowFieldsCSV, "shadow-allow-fields", "", "Recursive dot-path allowlist of argument fields retained (e.g. channel,text,customer.tier)")
+	cmd.Flags().BoolVar(&shadowOmitResponses, "shadow-omit-responses", false, "Drop upstream response bodies from traces/shadow recordings")
+	cmd.Flags().IntVar(&shadowRetentionDays, "shadow-retention-days", 7, "Retention window (days) for traces & shadow records")
 	return cmd
 }
 
@@ -1260,4 +1279,48 @@ func newImportShadowCmd() *cobra.Command {
 	cmd.Flags().StringVar(&policyPath, "policy", "", "Optional policy YAML path to attach")
 	cmd.Flags().BoolVar(&includeDenied, "include-denied", false, "Include policy-denied shadow calls in replay steps")
 	return cmd
+}
+
+func newRetentionCmd() *cobra.Command {
+	retCmd := &cobra.Command{
+		Use:   "retention",
+		Short: "Verifiable retention purging for SQLite traces & shadow logs",
+	}
+	var dataDir, sandbox, shadowPath string
+	var days float64
+	purgeCmd := &cobra.Command{
+		Use:   "purge",
+		Short: "Remove expired shadow records and SQLite traces atomically",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, err := storage.Open(dataDir, sandbox)
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+			tRem, tKept, err := st.PurgeExpiredTraces(days, time.Now().UnixMilli())
+			if err != nil {
+				return err
+			}
+			out := map[string]any{
+				"ok":     true,
+				"traces": map[string]any{"removed": tRem, "kept": tKept},
+			}
+			if strings.TrimSpace(shadowPath) != "" {
+				sRes, err := shadow.PurgeExpiredRecords(shadowPath, time.Now().UTC())
+				if err != nil {
+					return err
+				}
+				out["shadow"] = sRes
+			}
+			b, _ := json.MarshalIndent(out, "", "  ")
+			fmt.Println(string(b))
+			return nil
+		},
+	}
+	purgeCmd.Flags().StringVar(&dataDir, "data-dir", defaultDataDir(), "TwinBox data directory")
+	purgeCmd.Flags().StringVar(&sandbox, "sandbox", "default", "Sandbox identifier")
+	purgeCmd.Flags().StringVar(&shadowPath, "shadow", "", "Optional shadow JSONL file to purge expired records from")
+	purgeCmd.Flags().Float64Var(&days, "days", 7, "Trace retention window in days")
+	retCmd.AddCommand(purgeCmd)
+	return retCmd
 }

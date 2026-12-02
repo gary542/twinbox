@@ -286,6 +286,7 @@ export interface DurableBudgetStore {
   getBudgetUsage(ledgerKey: string, windowSeconds: number, nowMs: number): { used: number; callCount: number };
   tryReserveBudgets(items: BudgetCheckItem[], nowMs: number, requestId?: string, dryRun?: boolean): BudgetReserveResult;
   rollbackBudgetRequest(requestId: string): number;
+  markBudgetUncertain?(requestId: string): number;
   resetBudgets(): void;
 }
 
@@ -356,6 +357,8 @@ export interface PolicyEvalInput {
   nowMs?: number;
   /** Optional idempotency / request key so retries are not double-charged against durable budgets. */
   requestId?: string;
+  /** When true, indicates human approval was already granted; re-evaluates deny + budget rules cleanly. */
+  approved?: boolean;
   agentId?: string;
   agentRole?: string;
   delegatorId?: string;
@@ -370,6 +373,8 @@ export interface PolicyEvalResult {
   ruleId: string;
   severity: PolicySeverity;
   message: string;
+  /** Canonical principal+operation+delta scoped request key used for durable budget rollback/reconciliation. */
+  budgetRequestKey?: string;
   budget?: {
     ruleId: string;
     field: string;

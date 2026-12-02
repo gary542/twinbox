@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import YAML from "yaml";
 import { matchesTargetList } from "../chaos/chaos-engine.js";
 import type {
@@ -380,6 +381,30 @@ export class PolicyEngine {
     return 0;
   }
 
+  public markBudgetUncertain(requestId: string): number {
+    if (!requestId) return 0;
+    if (this.budgetStore && typeof this.budgetStore.markBudgetUncertain === "function") {
+      return this.budgetStore.markBudgetUncertain(requestId);
+    }
+    return 0;
+  }
+
+  /** Binds an idempotency key to principal, operation, and amount so keys cannot be replayed across different actions (TB-04). */
+  public static scopeRequestId(
+    rawRequestId: string | undefined,
+    agentId: string,
+    operation: string,
+    delta: number,
+  ): string {
+    const clean = (rawRequestId ?? "").trim();
+    if (!clean) return "";
+    return crypto
+      .createHash("sha256")
+      .update(`${agentId}|${operation}|${delta}|${clean}`, "utf-8")
+      .digest("hex")
+      .slice(0, 32);
+  }
+
   public shouldReleaseBudgetOnUpstreamError(toolOrRoute: string): boolean {
     for (const r of this.config.rules) {
       if (r.enabled === false || !r.budget) continue;
@@ -744,6 +769,18 @@ export class PolicyEngine {
         continue;
       }
 
+      // When human approval was already granted (post-approval re-eval), treat require_approval
+      // static rules as satisfied while STILL enforcing all deny rules and budget caps (TB-04).
+      if (input.approved && rule.action === "require_approval") {
+        matched.push({
+          id: rule.id,
+          action: "allow",
+          severity: "info",
+          message: `Approved by human operator (${rule.id})`,
+        });
+        continue;
+      }
+
       matched.push({
         id: rule.id,
         action: rule.action,
@@ -763,6 +800,11 @@ export class PolicyEngine {
     const provisionalDecision: PolicyAction = staticWinner ? staticWinner.action : defaultAction;
     const provisionallyAllowed = provisionalDecision === "allow" || provisionalDecision === "warn";
 
+    // Bind idempotency requestId strictly to principal + operation + total budget delta (TB-04)
+    const opKey = input.toolOrRoute ?? input.tool ?? input.route ?? "";
+    const totalDelta = budgetCandidates.reduce((acc, b) => acc + b.item.delta, 0);
+    const scopedRequestId = PolicyEngine.scopeRequestId(input.requestId, agentId, opKey, totalDelta);
+
     // Atomically check & reserve budgets ONLY when the call is not already blocked by a static/default rule
     if (provisionallyAllowed && budgetCandidates.length > 0) {
       if (this.budgetStore) {
@@ -770,7 +812,7 @@ export class PolicyEngine {
           const reserveRes = this.budgetStore.tryReserveBudgets(
             budgetCandidates.map((b) => b.item),
             nowMs,
-            input.requestId,
+            scopedRequestId,
             Boolean(input.dryRun),
           );
           if (!reserveRes.allowed && reserveRes.exceeded) {
@@ -805,8 +847,8 @@ export class PolicyEngine {
           };
         }
       } else {
-        // In-memory ledger path (with idempotency deduplication when requestId provided)
-        const reqId = (input.requestId ?? "").trim();
+        // In-memory ledger path (with principal/operation-scoped idempotency deduplication)
+        const reqId = scopedRequestId;
         let allDedup = false;
         if (reqId) {
           allDedup = budgetCandidates.every((c) => this.seenRequestIds.get(c.item.ledgerKey)?.has(reqId));
@@ -873,6 +915,7 @@ export class PolicyEngine {
             : defaultAction === "deny"
               ? "Denied by default_action: deny (production fail-closed policy)."
               : `Default action: ${defaultAction}`,
+        budgetRequestKey: scopedRequestId || undefined,
         matchedRules: [],
       };
     }
@@ -893,6 +936,7 @@ export class PolicyEngine {
       ruleId: winner.id,
       severity: winner.severity,
       message: winner.message,
+      budgetRequestKey: scopedRequestId || undefined,
       budget: winner.budget,
       matchedRules: matched.map(({ budget: _b, ...rest }) => rest),
     };

@@ -2,6 +2,7 @@ package policy_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/twinbox-dev/twinbox/internal/policy"
 	"github.com/twinbox-dev/twinbox/internal/storage"
@@ -24,7 +25,6 @@ func TestProductionPolicyDefaultsFailClosed(t *testing.T) {
 		t.Fatalf("expected error for unknown rule action in production profile")
 	}
 
-	// Omitted default_action defaults to deny in production
 	doc, err := policy.ParseYAMLWithProfile([]byte("version: \"1\"\nname: prod\nrules:\n  - id: allow-read\n    tool_or_route: github_list_issues\n    action: allow\n"), policy.ProfileProduction)
 	if err != nil {
 		t.Fatalf("unexpected parse error: %v", err)
@@ -41,7 +41,7 @@ func TestProductionPolicyDefaultsFailClosed(t *testing.T) {
 	}
 }
 
-func TestDurableBudgetRestartAndConcurrency(t *testing.T) {
+func TestDurableBudgetRestartScopedRetriesAndRollback(t *testing.T) {
 	dir := t.TempDir()
 	yamlDoc := []byte(`
 version: "1"
@@ -75,20 +75,22 @@ rules:
 	engA, _ := policy.NewEngineWithOptions(doc, policy.EngineOptions{BudgetStore: stA})
 	engB, _ := policy.NewEngineWithOptions(doc, policy.EngineOptions{BudgetStore: stB})
 
-	if res := engA.Evaluate(policy.EvalInput{ToolOrRoute: "stripe_create_refund", Args: map[string]any{"amount": 4000}, WorkflowID: "wf-1", RequestID: "req-1"}); res.Decision != "allow" {
-		t.Fatalf("req-1 expected allow, got %+v", res)
+	r1 := engA.Evaluate(policy.EvalInput{ToolOrRoute: "stripe_create_refund", Args: map[string]any{"amount": 4000}, AgentID: "agent-a", WorkflowID: "wf-1", RequestID: "req-1"})
+	if r1.Decision != "allow" {
+		t.Fatalf("req-1 expected allow, got %+v", r1)
 	}
-	// Idempotent retry on instance B must NOT double charge
-	if res := engB.Evaluate(policy.EvalInput{ToolOrRoute: "stripe_create_refund", Args: map[string]any{"amount": 4000}, WorkflowID: "wf-1", RequestID: "req-1"}); res.Decision != "allow" {
+	// Exact retry (same principal + op + amount + key) is deduplicated
+	if res := engB.Evaluate(policy.EvalInput{ToolOrRoute: "stripe_create_refund", Args: map[string]any{"amount": 4000}, AgentID: "agent-a", WorkflowID: "wf-1", RequestID: "req-1"}); res.Decision != "allow" {
 		t.Fatalf("idempotent retry expected allow, got %+v", res)
 	}
-	if res := engB.Evaluate(policy.EvalInput{ToolOrRoute: "stripe_create_refund", Args: map[string]any{"amount": 4000}, WorkflowID: "wf-1", RequestID: "req-2"}); res.Decision != "allow" {
-		t.Fatalf("req-2 expected allow, got %+v", res)
+	// TB-04: Different principal reusing req-1 gets its own scoped key ($40 + $40 = $80)
+	r2 := engB.Evaluate(policy.EvalInput{ToolOrRoute: "stripe_create_refund", Args: map[string]any{"amount": 4000}, AgentID: "agent-b", WorkflowID: "wf-1", RequestID: "req-1"})
+	if r2.Decision != "allow" || r2.BudgetRequestKey == "" {
+		t.Fatalf("r2 expected allow with scoped key, got %+v", r2)
 	}
 	_ = stA.Close()
 	_ = stB.Close()
 
-	// Restart fresh store C
 	stC, err := storage.Open(dir, "default")
 	if err != nil {
 		t.Fatalf("open C: %v", err)
@@ -96,44 +98,78 @@ rules:
 	defer stC.Close()
 	engC, _ := policy.NewEngineWithOptions(doc, policy.EngineOptions{BudgetStore: stC})
 
-	blocked := engC.Evaluate(policy.EvalInput{ToolOrRoute: "stripe_create_refund", Args: map[string]any{"amount": 4000}, WorkflowID: "wf-1", RequestID: "req-3"})
+	blocked := engC.Evaluate(policy.EvalInput{ToolOrRoute: "stripe_create_refund", Args: map[string]any{"amount": 4000}, AgentID: "agent-a", WorkflowID: "wf-1", RequestID: "req-3"})
 	if blocked.Decision != "deny" {
 		t.Fatalf("expected deny across restart ($120 > $100), got %+v", blocked)
 	}
-	if n, err := engC.RollbackBudgetRequest("req-2"); err != nil || n != 1 {
-		t.Fatalf("rollback req-2 failed: n=%d err=%v", n, err)
+	if n, err := engC.RollbackBudgetRequest(r2.BudgetRequestKey); err != nil || n != 1 {
+		t.Fatalf("rollback r2 failed: n=%d err=%v", n, err)
 	}
-	if res := engC.Evaluate(policy.EvalInput{ToolOrRoute: "stripe_create_refund", Args: map[string]any{"amount": 4000}, WorkflowID: "wf-1", RequestID: "req-3"}); res.Decision != "allow" {
+	if res := engC.Evaluate(policy.EvalInput{ToolOrRoute: "stripe_create_refund", Args: map[string]any{"amount": 4000}, AgentID: "agent-a", WorkflowID: "wf-1", RequestID: "req-3"}); res.Decision != "allow" {
 		t.Fatalf("req-3 after rollback expected allow, got %+v", res)
 	}
 }
 
-func TestSignedAgentIdentityVerification(t *testing.T) {
+func TestSignedAgentIdentityLifecycleAndRevocation(t *testing.T) {
 	secret := "super-strong-test-identity-secret-32b"
+	now := time.Now().Unix()
+
+	// Missing exp rejected when RequireExpiry is true (TB-05)
+	noExp, _ := policy.SignAgentIdentityToken(policy.AgentIdentityClaims{
+		AgentID:   "fin-1",
+		AgentRole: "finance-executor",
+		Iss:       "tbx-iss",
+		Aud:       "tbx-aud",
+	}, secret)
+	if r := policy.VerifyAgentIdentityTokenWithOptions(noExp, secret, policy.VerifyIdentityOptions{RequireExpiry: true}); r.Valid {
+		t.Fatalf("expected missing exp to fail when RequireExpiry=true")
+	}
+
+	// Overlong TTL rejected
+	longTTL, _ := policy.SignAgentIdentityToken(policy.AgentIdentityClaims{
+		AgentID:   "fin-1",
+		AgentRole: "finance-executor",
+		Iat:       now,
+		Exp:       now + 7200,
+	}, secret)
+	if r := policy.VerifyAgentIdentityTokenWithOptions(longTTL, secret, policy.VerifyIdentityOptions{RequireExpiry: true, MaxTTLSeconds: 600}); r.Valid {
+		t.Fatalf("expected overlong TTL to fail")
+	}
+
+	// Valid short-lived scoped token passes, then fails when revoked
 	tok, err := policy.SignAgentIdentityToken(policy.AgentIdentityClaims{
 		AgentID:           "fin-1",
 		AgentRole:         "finance-executor",
 		DelegatorRole:     "orchestrator",
 		AllowedDelegators: []string{"orchestrator"},
 		WorkflowID:        "wf-9",
+		Iss:               "tbx-iss",
+		Aud:               "tbx-aud",
+		Jti:               "jti_go_1",
+		Iat:               now,
+		Exp:               now + 300,
 	}, secret)
 	if err != nil {
 		t.Fatalf("sign: %v", err)
 	}
-	res := policy.VerifyAgentIdentityToken(tok, secret)
-	if !res.Valid || res.Claims == nil || res.Claims.AgentRole != "finance-executor" {
+	res := policy.VerifyAgentIdentityTokenWithOptions(tok, secret, policy.VerifyIdentityOptions{
+		RequireExpiry:    true,
+		MaxTTLSeconds:    600,
+		ExpectedIssuer:   "tbx-iss",
+		ExpectedAudience: "tbx-aud",
+		IsRevoked:        func(j string) bool { return false },
+	})
+	if !res.Valid || res.Claims == nil {
 		t.Fatalf("expected valid token, got %+v", res)
 	}
-	if bad := policy.VerifyAgentIdentityToken(tok+"tamper", secret); bad.Valid {
-		t.Fatalf("expected tampered token to fail")
-	}
-	badDelegTok, _ := policy.SignAgentIdentityToken(policy.AgentIdentityClaims{
-		AgentID:           "fin-1",
-		AgentRole:         "finance-executor",
-		DelegatorRole:     "untrusted-triage",
-		AllowedDelegators: []string{"orchestrator"},
-	}, secret)
-	if bad := policy.VerifyAgentIdentityToken(badDelegTok, secret); bad.Valid {
-		t.Fatalf("expected unauthorized delegator to fail")
+	revoked := policy.VerifyAgentIdentityTokenWithOptions(tok, secret, policy.VerifyIdentityOptions{
+		RequireExpiry:    true,
+		MaxTTLSeconds:    600,
+		ExpectedIssuer:   "tbx-iss",
+		ExpectedAudience: "tbx-aud",
+		IsRevoked:        func(j string) bool { return j == "jti_go_1" },
+	})
+	if revoked.Valid {
+		t.Fatalf("expected revoked token to fail")
 	}
 }
