@@ -88,26 +88,31 @@ type AssertionResult struct {
 }
 
 type RunResult struct {
-	RunID         string            `json:"runId"`
-	ScenarioName  string            `json:"scenarioName"`
-	Passed        bool              `json:"passed"`
-	Status        string            `json:"status"` // passed | failed | error
-	AgentExitCode int               `json:"agentExitCode"`
-	AgentOutput   string            `json:"agentOutput,omitempty"`
-	DurationMs    int64             `json:"durationMs"`
-	TraceCount    int               `json:"traceCount"`
-	Assertions    []AssertionResult `json:"assertions"`
-	StartedAt     string            `json:"startedAt"`
-	FinishedAt    string            `json:"finishedAt"`
+	RunID            string             `json:"runId"`
+	ScenarioName     string             `json:"scenarioName"`
+	Passed           bool               `json:"passed"`
+	Status           string             `json:"status"` // passed | failed | error
+	AgentExitCode    int                `json:"agentExitCode"`
+	AgentOutput      string             `json:"agentOutput,omitempty"`
+	DurationMs       int64              `json:"durationMs"`
+	TraceCount       int                `json:"traceCount"`
+	PolicyViolations int                `json:"policyViolations"`
+	Assertions       []AssertionResult  `json:"assertions"`
+	StateDiff        *storage.StateDiff `json:"stateDiff,omitempty"`
+	StartedAt        string             `json:"startedAt"`
+	FinishedAt       string             `json:"finishedAt"`
 }
 
 type Options struct {
 	ScenarioPath string
 	ScenarioYAML string
 	AgentCmd     string
+	AgentCwd     string
 	DataDir      string
 	JUnitPath    string
 	JSONPath     string
+	ExtraEnv     map[string]string
+	ChaosSeed    *int
 }
 
 // ParseScenario parses either a .yaml file or a Markdown file with YAML frontmatter (--- ... ---).
@@ -250,9 +255,17 @@ func Execute(ctx context.Context, opts Options) (*RunResult, error) {
 
 	// 5. Apply chaos rules
 	if sc.Chaos != nil {
-		srv.Chaos.SetConfig(*sc.Chaos)
+		cfg := *sc.Chaos
+		if opts.ChaosSeed != nil {
+			cfg.Seed = uint32(*opts.ChaosSeed)
+		}
+		srv.Chaos.SetConfig(cfg)
 	} else {
-		srv.Chaos.SetConfig(chaos.Config{Seed: 42, Rules: []chaos.Rule{}})
+		seed := uint32(42)
+		if opts.ChaosSeed != nil {
+			seed = uint32(*opts.ChaosSeed)
+		}
+		srv.Chaos.SetConfig(chaos.Config{Seed: seed, Rules: []chaos.Rule{}})
 	}
 
 	// 6. Start ephemeral server
@@ -267,6 +280,9 @@ func Execute(ctx context.Context, opts Options) (*RunResult, error) {
 
 	cmdStr := strings.TrimSpace(opts.AgentCmd)
 	cmdDir, _ := os.Getwd()
+	if strings.TrimSpace(opts.AgentCwd) != "" {
+		cmdDir = opts.AgentCwd
+	}
 	timeout := 30 * time.Second
 	var extraEnv map[string]string
 
@@ -294,6 +310,9 @@ func Execute(ctx context.Context, opts Options) (*RunResult, error) {
 			"LINEAR_API_URL="+baseURL+"/twins/linear",
 		)
 		for k, v := range extraEnv {
+			env = append(env, k+"="+v)
+		}
+		for k, v := range opts.ExtraEnv {
 			env = append(env, k+"="+v)
 		}
 		cmd.Env = env
@@ -340,18 +359,28 @@ func Execute(ctx context.Context, opts Options) (*RunResult, error) {
 		status = "failed"
 	}
 
+	policyViolations := 0
+	for _, tr := range traces {
+		if tr.PolicyDecision == "deny" {
+			policyViolations++
+		}
+	}
+	diff, _ := srv.Store.ComputeStateDiff("baseline")
+
 	runResult := &RunResult{
-		RunID:         runID,
-		ScenarioName:  sc.Name,
-		Passed:        allPassed,
-		Status:        status,
-		AgentExitCode: agentExit,
-		AgentOutput:   agentOutput,
-		DurationMs:    time.Since(startTime).Milliseconds(),
-		TraceCount:    len(traces),
-		Assertions:    results,
-		StartedAt:     startedAt,
-		FinishedAt:    finishedAt,
+		RunID:            runID,
+		ScenarioName:     sc.Name,
+		Passed:           allPassed,
+		Status:           status,
+		AgentExitCode:    agentExit,
+		AgentOutput:      agentOutput,
+		DurationMs:       time.Since(startTime).Milliseconds(),
+		TraceCount:       len(traces),
+		PolicyViolations: policyViolations,
+		Assertions:       results,
+		StateDiff:        diff,
+		StartedAt:        startedAt,
+		FinishedAt:       finishedAt,
 	}
 
 	summaryBytes, _ := json.Marshal(runResult)

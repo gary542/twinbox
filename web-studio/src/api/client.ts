@@ -522,6 +522,32 @@ export const api = {
       message: data.message as string | undefined,
     };
   },
+
+  async getArenaRuns(): Promise<import('../types').ArenaReport[]> {
+    const data = await requestJson<{ runs?: import('../types').ArenaReport[] }>('/arena/runs');
+    return Array.isArray(data.runs) ? data.runs : [];
+  },
+
+  async runArena(payload: {
+    demo?: boolean;
+    trials?: number;
+    concurrency?: number;
+    k?: number;
+    candidatesPath?: string;
+    scenarioPath?: string;
+  }): Promise<import('../types').ArenaReport> {
+    const data = await requestJson<{ ok?: boolean; report?: import('../types').ArenaReport; error?: string }>(
+      '/arena/run',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
+    if (!data.report) {
+      throw new Error(data.error || 'Arena run failed');
+    }
+    return data.report;
+  },
 };
 
 export interface StudioEvent {

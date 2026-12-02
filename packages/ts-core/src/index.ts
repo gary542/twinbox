@@ -45,3 +45,4 @@ export {
 } from "./server/app.js";
 export * from "./cert/attestation.js";
 export * from "./redteam/gauntlet.js";
+export * from "./arena/arena-runner.js";

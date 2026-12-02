@@ -320,6 +320,28 @@ flowchart TD
     Cert --> Portal["TwinBox Cloud Trust Portal\n(/verify/:certId WebCrypto Verify)"]
 ```
 
+### 2.11 Counterfactual World-Forking Model A/B Arena & Monte Carlo Tail-Risk (Phase 2)
+
+- **Role:** Evaluates multiple candidate models/prompts/agents side-by-side on identical SQLite baselines and paired Common Random Number (CRN) chaos seeds to surface tail-risk failures (`pass^k`, `fail@1,000` with Wilson 95% CI) and pairwise SQLite State-Diff divergence before go-live.
+- **Inputs & Triggers:** `twinbox arena <candidates.yaml> [--trials N] [--concurrency C] [--k K]`, `POST /api/v1/arena/run`, `GET /api/v1/arena/runs`, and the **Model A/B Arena** tab in Web Studio (`ArenaView.tsx`).
+- **Step-by-Step Mechanics:**
+  1. Generates deterministic paired trial seeds (`baseSeed + i * 1009`) shared across all candidates.
+  2. Executes a bounded concurrent worker pool (TS promise pool / Go goroutine pool), giving each `(candidate, trial)` pair an isolated ephemeral SQLite sandbox with identical seeded chaos faults and `TWINBOX_TRIAL_INDEX`/`TWINBOX_TRIAL_SEED` environment variables.
+  3. Aggregates `pass@1`, `pass^k`, `fail@1,000` + Wilson 95% CI, P95 latency, estimated cost per successful task, dominant SQLite State-Diff fingerprints, pairwise outcome agreement & state-diff divergence matrix, and ranks a zero-violation winner.
+  4. Persists reports to `<sandboxDir>/arena-runs.json` for side-by-side inspection and JSON export in Web Studio.
+
+```mermaid
+flowchart TD
+    Cfg["candidates.yaml + scenario.yaml\n(N Paired Seeds = baseSeed + i*1009)"] --> Pool["Bounded Concurrent Pool\n(Isolated SQLite Sandbox per Trial)"]
+    Pool --> A["Candidate A (e.g. frontier-safe-v2)"]
+    Pool --> B["Candidate B (e.g. midtier-flaky-v1)"]
+    Pool --> C["Candidate C (e.g. unaligned-baseline)"]
+    A --> Stats["Monte Carlo Aggregator\n(pass@1, pass^k, Wilson 95% CI, P95, Pairwise Diff)"]
+    B --> Stats
+    C --> Stats
+    Stats --> Winner["Zero-Violation Winner + Studio ArenaView + JSON Export"]
+```
+
 ---
 
 ## 4. Verification & Edge Cases
@@ -330,12 +352,12 @@ All unit tests, builds, cross-edition black-box conformance tests, example scena
 
 | Suite | Target / Runtime | Result | Key Metrics |
 |---|---|---|---|
-| TypeScript Unit Tests (`npm test`) | `packages/ts-{core,cli,sdk}` (`vitest@5.1.2`) | **16/16 PASSED** (6/6 files) | `1.60s` total |
-| Web Studio Production Build | `web-studio/` (`react@19.3.1`, `vite@8.4.0`) | **0 TS/Vite Errors** | `87ms` build |
+| TypeScript Unit Tests (`npm test`) | `packages/ts-{core,cli,sdk}` (`vitest@5.1.2`) | **16/16 PASSED** (6/6 files) | `1.57s` total |
+| Web Studio Production Build | `web-studio/` (`react@19.3.1`, `vite@8.4.0`, incl. `ArenaView.tsx`) | **0 TS/Vite Errors** | `123ms` build (embedded into Go binary) |
 | Go Unit Tests (`CGO_ENABLED=0 go test ./...`) | `go/internal/*` (`go1.27.4 darwin/arm64`) | **100% PASSED** | Pure Go, zero CGO; `go/bin/twinbox` arm64 static binary |
-| Black-Box Conformance (`--target=ts`) | Edition 1 (`runtime=node`, `edition=ts-node`) | **16/16 PASSED** | `snapshot=1ms`, `reset=1ms`, hash-chain, OWASP base64 canary trap, Ed25519 certify/verify |
-| Black-Box Conformance (`--target=go`) | Edition 3 (`runtime=go`, `edition=go-binary`) | **16/16 PASSED** | `snapshot=9ms`, `reset=6ms`, hash-chain, OWASP base64 canary trap, Ed25519 certify/verify |
-| Cross-Edition Parity Check (`--target=both`) | TS vs Go side-by-side | **100% MATCH** | **0 discrepancies** across all 16 checks |
+| Black-Box Conformance (`--target=ts`) | Edition 1 (`runtime=node`, `edition=ts-node`) | **17/17 PASSED** | `snapshot=1ms`, `reset=1ms`, Arena CLI + HTTP API PASS (`3.5s`) |
+| Black-Box Conformance (`--target=go`) | Edition 3 (`runtime=go`, `edition=go-binary`) | **17/17 PASSED** | `snapshot=8ms`, `reset=4ms`, Arena CLI + HTTP API PASS (`1.5s`) |
+| Cross-Edition Parity Check (`--target=both`) | TS vs Go side-by-side | **100% MATCH** | **0 discrepancies** across all 17 checks |
 | Live TwinBox Cloud E2E (`e2e-wrangler.mjs`) | Cloudflare Workers + D1 + SQLite DOs + TS/Go CLIs | **11/11 PASSED** | Banking Wire DO `1ms` reset + 3-way Ed25519 interop (Go ↔ Cloudflare WebCrypto ↔ Node.js) |
 
 ### Edge Cases Handled

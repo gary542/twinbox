@@ -6,6 +6,7 @@ import {
   Database,
   FileCode2,
   Flame,
+  GitCompare,
   RefreshCw,
   Shield,
   X,
@@ -32,6 +33,7 @@ import { TraceTimelineView } from './views/TraceTimelineView';
 import { StateDiffView } from './views/StateDiffView';
 import { ChaosWorkbenchView } from './views/ChaosWorkbenchView';
 import { PolicyGuardView } from './views/PolicyGuardView';
+import { ArenaView } from './views/ArenaView';
 import { SpecCompilerView } from './views/SpecCompilerView';
 import { TwinsCloudView } from './views/TwinsCloudView';
 
@@ -336,6 +338,12 @@ export function App() {
       badgeTone: pendingApprovalsCount > 0 ? 'amber' : 'default',
     },
     {
+      id: 'arena',
+      label: 'Model A/B Arena',
+      icon: GitCompare,
+      badgeTone: 'emerald',
+    },
+    {
       id: 'compiler',
       label: 'Spec-to-Twin',
       icon: FileCode2,
@@ -471,6 +479,8 @@ export function App() {
             onNotify={notify}
           />
         )}
+
+        {activeTab === 'arena' && <ArenaView onNotify={notify} />}
 
         {activeTab === 'compiler' && (
           <SpecCompilerView

@@ -40,6 +40,9 @@ type Approval struct {
 // RunExecutorFunc allows injecting the scenario runner into /api/v1/runs/execute without circular imports.
 type RunExecutorFunc func(ctx context.Context, req ExecuteRunRequest) (map[string]any, error)
 
+// ArenaExecutorFunc allows injecting the counterfactual Model A/B Arena runner without circular imports.
+type ArenaExecutorFunc func(ctx context.Context, rawBody []byte) (any, error)
+
 type ExecuteRunRequest struct {
 	ScenarioPath string `json:"scenarioPath"`
 	ScenarioYAML string `json:"scenarioYaml"`
@@ -48,14 +51,15 @@ type ExecuteRunRequest struct {
 
 // Server wires together SQLite storage, twins, compiler, chaos, policy, cloud, SSE, MCP, and Studio UI.
 type Server struct {
-	Store       *storage.Store
-	Registry    *compiler.Registry
-	Twins       *twins.Engine
-	Chaos       *chaos.Engine
-	Policy      *policy.Engine
-	Cloud       *cloud.Adapter
-	Events      *EventHub
-	RunExecutor RunExecutorFunc
+	Store         *storage.Store
+	Registry      *compiler.Registry
+	Twins         *twins.Engine
+	Chaos         *chaos.Engine
+	Policy        *policy.Engine
+	Cloud         *cloud.Adapter
+	Events        *EventHub
+	RunExecutor   RunExecutorFunc
+	ArenaExecutor ArenaExecutorFunc
 
 	mu        sync.Mutex
 	activeRun string
@@ -765,6 +769,41 @@ func (s *Server) handleStudioAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		s.Events.Publish("run", summary)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "run": summary})
+
+	case path == "/arena/runs" && r.Method == http.MethodGet:
+		var runs []any
+		if b, err := s.Store.ReadSandboxFile("arena-runs.json"); err == nil {
+			_ = json.Unmarshal(b, &runs)
+		}
+		if runs == nil {
+			runs = []any{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"runs": runs})
+
+	case path == "/arena/run" && r.Method == http.MethodPost:
+		if s.ArenaExecutor == nil {
+			writeJSON(w, http.StatusNotImplemented, map[string]any{"ok": false, "error": "arena executor not configured"})
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		report, err := s.ArenaExecutor(r.Context(), raw)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		var existing []any
+		if b, err := s.Store.ReadSandboxFile("arena-runs.json"); err == nil {
+			_ = json.Unmarshal(b, &existing)
+		}
+		next := append([]any{report}, existing...)
+		if len(next) > 25 {
+			next = next[:25]
+		}
+		if b, err := json.MarshalIndent(next, "", "  "); err == nil {
+			_ = s.Store.SaveSandboxFile("arena-runs.json", b)
+		}
+		s.Events.Publish("run", map[string]any{"action": "arena_completed", "report": report})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "report": report})
 
 	case path == "/events" && r.Method == http.MethodGet:
 		s.Events.ServeHTTP(w, r)

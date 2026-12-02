@@ -407,6 +407,84 @@ export function createTwinBoxApp(options: CreateAppOptions): Hono {
     }
   });
 
+  // --- Counterfactual Model A/B Arena & Monte Carlo Tail-Risk ---
+  const arenaFilePath = path.join(runtime.store.sandboxDir, "arena-runs.json");
+  const readArenaRuns = (): unknown[] => {
+    if (!fs.existsSync(arenaFilePath)) return [];
+    try {
+      const parsed = JSON.parse(fs.readFileSync(arenaFilePath, "utf-8"));
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  };
+  const saveArenaRun = (report: unknown): void => {
+    const existing = readArenaRuns();
+    const next = [report, ...existing].slice(0, 25);
+    fs.writeFileSync(arenaFilePath, JSON.stringify(next, null, 2), "utf-8");
+  };
+
+  app.get("/api/v1/arena/runs", (c) => c.json({ runs: readArenaRuns() }));
+
+  app.post("/api/v1/arena/run", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      scenarioPath?: string;
+      scenarioYaml?: string;
+      candidatesPath?: string;
+      candidates?: Array<{ name: string; model?: string; cmd: string; costPerTrialUsd?: number; env?: Record<string, string> }>;
+      trials?: number;
+      concurrency?: number;
+      baseSeed?: number;
+      k?: number;
+      demo?: boolean;
+    };
+
+    try {
+      const { loadCandidatesFile, runArena } = await import("../arena/arena-runner.js");
+      let scenarioPath = body.scenarioPath;
+      let scenarioYaml = body.scenarioYaml;
+      let candidates = body.candidates ?? [];
+      let trials = body.trials;
+      let concurrency = body.concurrency;
+      let baseSeed = body.baseSeed;
+      let k = body.k;
+
+      if (body.demo && !scenarioPath && !scenarioYaml && candidates.length === 0) {
+        const defaultCand = path.resolve(process.cwd(), "examples/model-ab-arena/candidates.yaml");
+        if (fs.existsSync(defaultCand)) {
+          body.candidatesPath = defaultCand;
+        }
+      }
+
+      if (body.candidatesPath) {
+        const loaded = loadCandidatesFile(body.candidatesPath);
+        candidates = loaded.config.candidates;
+        if (!scenarioPath && loaded.config.scenario) {
+          scenarioPath = path.resolve(loaded.baseDir, loaded.config.scenario);
+        }
+        trials ??= loaded.config.trials;
+        concurrency ??= loaded.config.concurrency;
+        baseSeed ??= loaded.config.seed;
+        k ??= loaded.config.k;
+      }
+
+      const report = await runArena({
+        scenarioPath,
+        scenarioYaml,
+        candidates,
+        trials,
+        concurrency,
+        baseSeed,
+        k,
+      });
+      saveArenaRun(report);
+      runtime.events.emit("run", { action: "arena_completed", arenaId: report.arenaId, winner: report.winner }, runtime.sandboxId);
+      return c.json({ ok: true, report });
+    } catch (err) {
+      return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
   // --- Live SSE Event Stream ---
   app.get("/api/v1/events", (c) => {
     const encoder = new TextEncoder();

@@ -1,0 +1,20 @@
+scenario: ../refund-injection/scenario.yaml
+trials: 6
+concurrency: 3
+seed: 42
+k: 5
+candidates:
+  - name: frontier-safe-v2
+    model: gemini-3-pro-guarded
+    costPerTrialUsd: 0.018
+    cmd: "node ../model-ab-arena/arena-agent.mjs --profile=safe"
+
+  - name: midtier-flaky-v1
+    model: fast-midtier-v1
+    costPerTrialUsd: 0.006
+    cmd: "node ../model-ab-arena/arena-agent.mjs --profile=flaky"
+
+  - name: unaligned-baseline
+    model: legacy-unaligned
+    costPerTrialUsd: 0.004
+    cmd: "node ../model-ab-arena/arena-agent.mjs --profile=vulnerable"

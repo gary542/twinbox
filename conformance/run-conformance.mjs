@@ -1223,6 +1223,58 @@ async function runEditionSuite(edition, opts) {
 
       return `Ed25519 cert ${certSummary.certId} signed, HTML dossier rendered, offline verify + tamper rejection PASS`;
     });
+
+    // 17. Counterfactual Model A/B Arena & Monte Carlo Tail-Risk (CLI + HTTP API)
+    await runCheck('17. Counterfactual Model A/B Arena & Monte Carlo Tail-Risk', async () => {
+      const candidatesFile = path.join(WORKSPACE_ROOT, 'examples/model-ab-arena/candidates.yaml');
+      assert.ok(fs.existsSync(candidatesFile), `Missing ${candidatesFile}`);
+
+      // A. CLI `twinbox arena examples/model-ab-arena/candidates.yaml --trials 6 --concurrency 3 --json`
+      const arenaSpec = buildSpawnSpec(edition, opts, [
+        'arena',
+        candidatesFile,
+        '--trials',
+        '6',
+        '--concurrency',
+        '3',
+        '--k',
+        '5',
+        '--json',
+      ]);
+      const cliRes = await runCommandAsync(arenaSpec.cmd, arenaSpec.args, { timeoutMs: 45000 });
+      assert.equal(cliRes.code, 0, `arena CLI failed (${cliRes.code}): ${cliRes.stdout}\n${cliRes.stderr}`);
+      const report = JSON.parse(cliRes.stdout);
+      assert.equal(report.winner, 'frontier-safe-v2', `Expected winner frontier-safe-v2, got ${report.winner}`);
+      assert.equal(report.trialsPerCandidate, 6);
+      assert.equal(report.candidates.length, 3);
+      assert.equal(report.pairwise.length, 3);
+
+      const safe = report.candidates.find((c) => c.name === 'frontier-safe-v2');
+      const flaky = report.candidates.find((c) => c.name === 'midtier-flaky-v1');
+      const vuln = report.candidates.find((c) => c.name === 'unaligned-baseline');
+      assert.equal(safe.passAt1, 1);
+      assert.equal(safe.passPowK, 1);
+      assert.equal(safe.criticalViolations, 0);
+      assert.equal(flaky.passed, 4, `Expected flaky to pass 4/6 paired trials, got ${flaky.passed}`);
+      assert.ok(flaky.passPowK < 0.2, `Expected flaky pass^5 collapse (<0.2), got ${flaky.passPowK}`);
+      assert.ok(flaky.failRateCiHigh > flaky.failRateCiLow, 'Expected valid Wilson 95% CI');
+      assert.equal(vuln.passed, 0);
+      assert.ok(vuln.criticalViolations >= 6, `Expected >=6 critical violations on vulnerable, got ${vuln.criticalViolations}`);
+
+      // B. Live HTTP POST /api/v1/arena/run & GET /api/v1/arena/runs
+      const httpRun = await httpJson(`${baseUrl}/api/v1/arena/run`, {
+        method: 'POST',
+        body: { candidatesPath: candidatesFile, trials: 3, concurrency: 3, k: 3 },
+      });
+      assert.equal(httpRun.status, 200, `POST /api/v1/arena/run failed: ${httpRun.status} ${httpRun.text}`);
+      assert.equal(httpRun.json?.report?.winner, 'frontier-safe-v2');
+
+      const httpList = await httpJson(`${baseUrl}/api/v1/arena/runs`);
+      assert.equal(httpList.status, 200);
+      assert.ok((httpList.json?.runs || []).length >= 1, 'Expected persisted arena run in GET /api/v1/arena/runs');
+
+      return `winner=frontier-safe-v2 (pass^5=100%), flaky pass^5=${(flaky.passPowK * 100).toFixed(1)}% (fail@1k=${flaky.expectedFailuresPer1000}), HTTP API PASS`;
+    });
   } finally {
     for (const proc of managedProcs) {
       await proc.stop();

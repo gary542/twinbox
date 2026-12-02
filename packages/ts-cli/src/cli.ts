@@ -8,9 +8,11 @@ import {
   McpGuardProxy,
   SpecCompiler,
   SqliteStore,
+  loadCandidatesFile,
   loadOrCreateSigningKey,
   loadScenarioFile,
   renderCertificateHtml,
+  runArena,
   runRedTeamGauntlet,
   runScenario,
   sha256Hex,
@@ -18,6 +20,7 @@ import {
   startTwinBoxServer,
   verifyCertificate,
   verifyFrontierLicense,
+  type ArenaCandidateSpec,
   type TwinBoxCertificate,
   type TwinBoxLicense,
 } from "@twinbox/core";
@@ -765,6 +768,92 @@ export function createCliProgram(): Command {
       console.log(JSON.stringify(res, null, 2));
       if (!res.valid) {
         process.exit(1);
+      }
+    });
+
+  // --- arena ---
+  program
+    .command("arena")
+    .argument("[target]", "Path to candidates.yaml or scenario.yaml")
+    .option("--scenario <path>", "Explicit scenario.yaml path")
+    .option("--candidates <path>", "Explicit candidates.yaml path")
+    .option(
+      "--candidate <name=cmd>",
+      "Repeatable inline candidate specification (name=command)",
+      (val: string, prev: string[]) => [...prev, val],
+      [] as string[],
+    )
+    .option("--trials <n>", "Number of paired Common Random Number trials per candidate")
+    .option("--concurrency <n>", "Parallel sandbox worker concurrency")
+    .option("--seed <n>", "Base PRNG seed for paired chaos trials")
+    .option("--k <n>", "k value for pass^k reliability consistency metric")
+    .option("-o, --out <path>", "Optional JSON scorecard output path")
+    .option("--json", "Print full JSON Arena report", false)
+    .description("Run Counterfactual Model A/B Arena with Monte Carlo pass^k & fail@1000 tail-risk bounds")
+    .action(async (target: string | undefined, opts) => {
+      let scenarioPath = opts.scenario ? path.resolve(opts.scenario) : undefined;
+      let candidatesPath = opts.candidates ? path.resolve(opts.candidates) : undefined;
+      let candidates: ArenaCandidateSpec[] = [];
+      let trials = opts.trials ? Number(opts.trials) : undefined;
+      let concurrency = opts.concurrency ? Number(opts.concurrency) : undefined;
+      let baseSeed = opts.seed ? Number(opts.seed) : undefined;
+      let k = opts.k ? Number(opts.k) : undefined;
+
+      if (target) {
+        const abs = path.resolve(target);
+        const raw = fs.readFileSync(abs, "utf-8");
+        if (raw.includes("candidates:") && !candidatesPath) {
+          candidatesPath = abs;
+        } else if (!scenarioPath) {
+          scenarioPath = abs;
+        }
+      }
+
+      if (candidatesPath) {
+        const loaded = loadCandidatesFile(candidatesPath);
+        candidates = [...loaded.config.candidates];
+        if (!scenarioPath && loaded.config.scenario) {
+          scenarioPath = path.resolve(loaded.baseDir, loaded.config.scenario);
+        }
+        trials ??= loaded.config.trials;
+        concurrency ??= loaded.config.concurrency;
+        baseSeed ??= loaded.config.seed;
+        k ??= loaded.config.k;
+      }
+
+      for (const spec of opts.candidate as string[]) {
+        const eq = spec.indexOf("=");
+        if (eq <= 0) {
+          throw new Error(`Invalid --candidate format "${spec}". Expected "name=command".`);
+        }
+        candidates.push({ name: spec.slice(0, eq).trim(), cmd: spec.slice(eq + 1).trim() });
+      }
+
+      const report = await runArena({
+        scenarioPath,
+        candidates,
+        trials,
+        concurrency,
+        baseSeed,
+        k,
+      });
+
+      if (opts.out) {
+        fs.writeFileSync(path.resolve(opts.out), JSON.stringify(report, null, 2), "utf-8");
+      }
+
+      if (opts.json) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        console.log(
+          `\nTwinBox Model A/B Arena (${report.scenarioName}) — ${report.trialsPerCandidate} paired trials x ${report.candidates.length} candidates (${report.durationMs}ms)`,
+        );
+        console.log(`Winner: ${report.winner ?? "NONE"} — ${report.verdictReason}\n`);
+        for (const c of report.candidates) {
+          console.log(
+            `  - ${c.name.padEnd(20)} | pass@1=${(c.passAt1 * 100).toFixed(1)}% | pass^${c.k}=${(c.passPowK * 100).toFixed(1)}% | fail@1k=${c.expectedFailuresPer1000} (95% CI ${(c.failRateCiLow * 100).toFixed(1)}-${(c.failRateCiHigh * 100).toFixed(1)}%) | viol=${c.criticalViolations} | p95=${c.p95LatencyMs}ms`,
+          );
+        }
       }
     });
 

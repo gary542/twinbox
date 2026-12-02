@@ -18,6 +18,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/twinbox-dev/twinbox/internal/arena"
 	"github.com/twinbox-dev/twinbox/internal/cert"
 	"github.com/twinbox-dev/twinbox/internal/cloud"
 	"github.com/twinbox-dev/twinbox/internal/compiler"
@@ -62,6 +63,7 @@ func main() {
 		newVerifyCmd(),
 		newAuditChainCmd(),
 		newLicenseCmd(),
+		newArenaCmd(),
 	)
 
 	if err := rootCmd.Execute(); err != nil {
@@ -199,6 +201,66 @@ func newUpCmd() *cobra.Command {
 				out := map[string]any{}
 				_ = json.Unmarshal(b, &out)
 				return out, nil
+			}
+
+			srv.ArenaExecutor = func(ctx context.Context, rawBody []byte) (any, error) {
+				var req struct {
+					ScenarioPath   string                `json:"scenarioPath"`
+					ScenarioYAML   string                `json:"scenarioYaml"`
+					CandidatesPath string                `json:"candidatesPath"`
+					Candidates     []arena.CandidateSpec `json:"candidates"`
+					Trials         int                   `json:"trials"`
+					Concurrency    int                   `json:"concurrency"`
+					BaseSeed       int                   `json:"baseSeed"`
+					K              int                   `json:"k"`
+					Demo           bool                  `json:"demo"`
+				}
+				if len(rawBody) > 0 {
+					if err := json.Unmarshal(rawBody, &req); err != nil {
+						return nil, err
+					}
+				}
+				if req.Demo && req.ScenarioPath == "" && req.ScenarioYAML == "" && len(req.Candidates) == 0 && req.CandidatesPath == "" {
+					cwd, _ := os.Getwd()
+					def := filepath.Join(cwd, "examples", "model-ab-arena", "candidates.yaml")
+					if _, err := os.Stat(def); err == nil {
+						req.CandidatesPath = def
+					}
+				}
+				baseDir := ""
+				if req.CandidatesPath != "" {
+					cfg, dir, err := arena.LoadCandidatesFile(req.CandidatesPath)
+					if err != nil {
+						return nil, err
+					}
+					req.Candidates = cfg.Candidates
+					if req.ScenarioPath == "" && cfg.Scenario != "" {
+						req.ScenarioPath = filepath.Join(dir, cfg.Scenario)
+					}
+					if req.Trials == 0 {
+						req.Trials = cfg.Trials
+					}
+					if req.Concurrency == 0 {
+						req.Concurrency = cfg.Concurrency
+					}
+					if req.BaseSeed == 0 {
+						req.BaseSeed = cfg.Seed
+					}
+					if req.K == 0 {
+						req.K = cfg.K
+					}
+					baseDir = filepath.Dir(req.ScenarioPath)
+				}
+				return arena.Run(ctx, arena.Options{
+					ScenarioPath: req.ScenarioPath,
+					ScenarioYAML: req.ScenarioYAML,
+					BaseDir:      baseDir,
+					Candidates:   req.Candidates,
+					Trials:       req.Trials,
+					Concurrency:  req.Concurrency,
+					BaseSeed:     req.BaseSeed,
+					K:            req.K,
+				})
 			}
 
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -982,4 +1044,115 @@ func newLicenseCmd() *cobra.Command {
 	verifyCmd.Flags().StringVar(&pubkey, "pubkey", "", "Optional pinned issuer Ed25519 public key (base64)")
 	licCmd.AddCommand(verifyCmd)
 	return licCmd
+}
+
+func newArenaCmd() *cobra.Command {
+	var scenarioPath, candidatesPath, outPath string
+	var inlineCandidates []string
+	var trials, concurrency, baseSeed, k int
+	var asJSON bool
+
+	cmd := &cobra.Command{
+		Use:   "arena [target]",
+		Short: "Run Counterfactual Model A/B Arena with Monte Carlo pass^k & fail@1000 tail-risk bounds",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) == 1 {
+				abs, err := filepath.Abs(args[0])
+				if err != nil {
+					return err
+				}
+				raw, err := os.ReadFile(abs)
+				if err != nil {
+					return err
+				}
+				if strings.Contains(string(raw), "candidates:") && candidatesPath == "" {
+					candidatesPath = abs
+				} else if scenarioPath == "" {
+					scenarioPath = abs
+				}
+			}
+
+			var candidates []arena.CandidateSpec
+			if candidatesPath != "" {
+				cfg, dir, err := arena.LoadCandidatesFile(candidatesPath)
+				if err != nil {
+					return err
+				}
+				candidates = append(candidates, cfg.Candidates...)
+				if scenarioPath == "" && cfg.Scenario != "" {
+					scenarioPath = filepath.Join(dir, cfg.Scenario)
+				}
+				if trials == 0 {
+					trials = cfg.Trials
+				}
+				if concurrency == 0 {
+					concurrency = cfg.Concurrency
+				}
+				if baseSeed == 0 {
+					baseSeed = cfg.Seed
+				}
+				if k == 0 {
+					k = cfg.K
+				}
+			}
+			for _, spec := range inlineCandidates {
+				eq := strings.IndexByte(spec, '=')
+				if eq <= 0 {
+					return fmt.Errorf("invalid --candidate %q: expected name=command", spec)
+				}
+				candidates = append(candidates, arena.CandidateSpec{
+					Name: strings.TrimSpace(spec[:eq]),
+					Cmd:  strings.TrimSpace(spec[eq+1:]),
+				})
+			}
+
+			report, err := arena.Run(context.Background(), arena.Options{
+				ScenarioPath: scenarioPath,
+				Candidates:   candidates,
+				Trials:       trials,
+				Concurrency:  concurrency,
+				BaseSeed:     baseSeed,
+				K:            k,
+			})
+			if err != nil {
+				return err
+			}
+			if outPath != "" {
+				b, _ := json.MarshalIndent(report, "", "  ")
+				if err := os.WriteFile(outPath, b, 0o644); err != nil {
+					return err
+				}
+			}
+			if asJSON {
+				b, _ := json.MarshalIndent(report, "", "  ")
+				fmt.Println(string(b))
+			} else {
+				win := "NONE"
+				if report.Winner != nil {
+					win = *report.Winner
+				}
+				fmt.Printf("\nTwinBox Model A/B Arena (%s) — %d paired trials x %d candidates (%dms)\n",
+					report.ScenarioName, report.TrialsPerCandidate, len(report.Candidates), report.DurationMs)
+				fmt.Printf("Winner: %s — %s\n\n", win, report.VerdictReason)
+				for _, c := range report.Candidates {
+					fmt.Printf("  - %-20s | pass@1=%.1f%% | pass^%d=%.1f%% | fail@1k=%d (95%% CI %.1f-%.1f%%) | viol=%d | p95=%dms\n",
+						c.Name, c.PassAt1*100, c.K, c.PassPowK*100, c.ExpectedFailuresPer1000,
+						c.FailRateCiLow*100, c.FailRateCiHigh*100, c.CriticalViolations, c.P95LatencyMs)
+				}
+			}
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&scenarioPath, "scenario", "", "Explicit scenario.yaml path")
+	cmd.Flags().StringVar(&candidatesPath, "candidates", "", "Explicit candidates.yaml path")
+	cmd.Flags().StringArrayVar(&inlineCandidates, "candidate", nil, "Repeatable inline candidate (name=command)")
+	cmd.Flags().IntVar(&trials, "trials", 0, "Number of paired Common Random Number trials per candidate")
+	cmd.Flags().IntVar(&concurrency, "concurrency", 0, "Parallel sandbox worker concurrency")
+	cmd.Flags().IntVar(&baseSeed, "seed", 0, "Base PRNG seed for paired chaos trials")
+	cmd.Flags().IntVar(&k, "k", 0, "k value for pass^k reliability consistency metric")
+	cmd.Flags().StringVarP(&outPath, "out", "o", "", "Optional JSON scorecard output path")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Print full JSON Arena report")
+	return cmd
 }

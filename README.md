@@ -169,6 +169,7 @@ Both editions implement the exact same CLI surface:
 | `twinbox certify [suite] [--agent-name <name>] [--html <dossier.html>] [--publish]` | Emit an Ed25519-signed Pre-Market Agent Certificate, printable HTML dossier & Cloud Trust Portal link |
 | `twinbox verify <cert.json> [--pubkey <base64>]` / `twinbox audit-chain` | Offline Ed25519 certificate verification & SHA-256 tamper-evident trace ledger integrity check |
 | `twinbox license verify <license.json> [--pubkey <base64>]` | Offline Ed25519 verification for Air-Gapped Frontier & Enterprise Go binary licenses |
+| `twinbox arena <candidates.yaml> [--trials 10] [--concurrency 4] [--k 5]` | Counterfactual Model A/B Arena with paired Common Random Numbers, `pass^k`, `fail@1000` (Wilson 95% CI) & State-Diff divergence |
 
 ---
 

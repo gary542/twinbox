@@ -237,8 +237,58 @@ export type ActiveTab =
   | 'state'
   | 'chaos'
   | 'policy'
+  | 'arena'
   | 'compiler'
   | 'catalog';
+
+export interface ArenaCandidateSummary {
+  name: string;
+  model: string;
+  cmd: string;
+  trials: number;
+  passed: number;
+  failed: number;
+  passAt1: number;
+  passPowK: number;
+  k: number;
+  failRate: number;
+  failRateCiLow: number;
+  failRateCiHigh: number;
+  expectedFailuresPer1000: number;
+  criticalViolations: number;
+  meanLatencyMs: number;
+  p95LatencyMs: number;
+  estimatedCostPerSuccessUsd: number | null;
+  dominantStateDiffCounts: Record<string, { added: number; modified: number; removed: number }>;
+  dominantStateDiffHash: string;
+}
+
+export interface ArenaPairwiseComparison {
+  candidateA: string;
+  candidateB: string;
+  pairedTrials: number;
+  outcomeAgreementRate: number;
+  stateDiffDivergenceRate: number;
+  passRateDelta: number;
+  latencyDeltaMs: number;
+}
+
+export interface ArenaReport {
+  arenaId: string;
+  scenarioName: string;
+  startedAt: string;
+  finishedAt: string;
+  durationMs: number;
+  trialsPerCandidate: number;
+  concurrency: number;
+  baseSeed: number;
+  k: number;
+  pairedSeeds: number[];
+  winner: string | null;
+  verdictReason: string;
+  candidates: ArenaCandidateSummary[];
+  pairwise: ArenaPairwiseComparison[];
+}
 
 export interface ToastMessage {
   id: string;
