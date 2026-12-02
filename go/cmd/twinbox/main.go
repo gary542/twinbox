@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -49,6 +50,7 @@ func main() {
 		newResetCmd(),
 		newLoginCmd(),
 		newShareCmd(),
+		newPolicyCmd(),
 		newCloudCmd(),
 		newTwinCmd(),
 	)
@@ -455,6 +457,7 @@ func newResetCmd() *cobra.Command {
 
 func newLoginCmd() *cobra.Command {
 	var demo bool
+	var device bool
 	var token string
 	var email string
 	var cloudURL string
@@ -462,9 +465,23 @@ func newLoginCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "login",
-		Short: "Authenticate with TwinBox Cloud or enable offline demo preview mode",
+		Short: "Authenticate with TwinBox Cloud (GitHub Device Flow / token) or offline demo preview",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			adapter := cloud.NewAdapter(dataDir)
+			if device {
+				started, err := adapter.StartDeviceLogin(cloudURL)
+				if err != nil {
+					return err
+				}
+				fmt.Printf("Authorize TwinBox CLI in your browser:\n  URL  : %s\n  Code : %s\n", started.VerificationURIComplete, started.UserCode)
+				res, err := adapter.PollDeviceLogin(cloudURL, started.DeviceCode, 2*time.Minute)
+				if err != nil {
+					return err
+				}
+				b, _ := json.MarshalIndent(res, "", "  ")
+				fmt.Println(string(b))
+				return nil
+			}
 			res, err := adapter.Login(demo, token, email, cloudURL)
 			if err != nil {
 				return err
@@ -475,6 +492,7 @@ func newLoginCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&demo, "demo", false, "Enable offline TwinBox Cloud demo preview mode")
+	cmd.Flags().BoolVar(&device, "device", false, "Authenticate via browser GitHub Device-Code flow")
 	cmd.Flags().StringVar(&token, "token", "", "TwinBox Cloud API token")
 	cmd.Flags().StringVar(&email, "email", "", "Account email")
 	cmd.Flags().StringVar(&cloudURL, "cloud-url", "https://cloud.twinbox.dev", "TwinBox Cloud endpoint URL")
@@ -485,16 +503,18 @@ func newLoginCmd() *cobra.Command {
 func newShareCmd() *cobra.Command {
 	var serverURL string
 	var dataDir string
+	var sandbox string
 	var title string
+	var visibility string
 
 	cmd := &cobra.Command{
 		Use:   "share <runId>",
-		Short: "Generate a shareable TwinBox Cloud trace permalink",
+		Short: "Upload client-redacted traces to TwinBox Cloud and generate a replay permalink",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			runID := args[0]
 			if serverURL != "" {
-				body, _ := json.Marshal(map[string]any{"runId": runID, "title": title})
+				body, _ := json.Marshal(map[string]any{"runId": runID, "title": title, "visibility": visibility})
 				resp, err := http.Post(strings.TrimRight(serverURL, "/")+"/api/v1/cloud/share", "application/json", bytes.NewReader(body))
 				if err != nil {
 					return err
@@ -504,20 +524,59 @@ func newShareCmd() *cobra.Command {
 				fmt.Println(string(out))
 				return nil
 			}
+			var traceItems []any
+			if st, err := storage.Open(dataDir, sandbox); err == nil {
+				if rows, err := st.ListTraces(100, ""); err == nil {
+					raw, _ := json.Marshal(rows)
+					_ = json.Unmarshal(raw, &traceItems)
+				}
+				st.Close()
+			}
 			adapter := cloud.NewAdapter(dataDir)
-			res := adapter.Share(runID, title)
+			res := adapter.ShareWithTraces(runID, title, visibility, traceItems)
 			b, _ := json.MarshalIndent(res, "", "  ")
 			fmt.Println(string(b))
-			if res.RequiresLogin {
-				return fmt.Errorf("authentication required: run `twinbox login --demo`")
+			if res.RequiresLogin || !res.OK {
+				return fmt.Errorf("%s", res.Message)
 			}
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&serverURL, "url", "", "Optional running TwinBox server URL")
 	cmd.Flags().StringVar(&dataDir, "data-dir", defaultDataDir(), "TwinBox data directory")
+	cmd.Flags().StringVar(&sandbox, "sandbox", "default", "Sandbox identifier")
 	cmd.Flags().StringVar(&title, "title", "", "Optional trace share title")
+	cmd.Flags().StringVar(&visibility, "visibility", "unlisted", "Share visibility: unlisted or private")
 	return cmd
+}
+
+func newPolicyCmd() *cobra.Command {
+	var dataDir string
+	var outPath string
+	policyCmd := &cobra.Command{
+		Use:   "policy",
+		Short: "Sync organization guardrail policies from TwinBox Cloud",
+	}
+	pullCmd := &cobra.Command{
+		Use:   "pull",
+		Short: "Pull active organization policy.yaml from TwinBox Cloud",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			adapter := cloud.NewAdapter(dataDir)
+			res, err := adapter.PullOrgPolicy()
+			if err != nil {
+				return err
+			}
+			if err := os.WriteFile(outPath, []byte(res.YAML), 0o644); err != nil {
+				return err
+			}
+			fmt.Printf("Synced Org Policy %q (v%d) -> %s\n", res.Name, res.Version, outPath)
+			return nil
+		},
+	}
+	pullCmd.Flags().StringVar(&dataDir, "data-dir", defaultDataDir(), "TwinBox data directory")
+	pullCmd.Flags().StringVarP(&outPath, "out", "o", "policy.yaml", "Output path for synced policy.yaml")
+	policyCmd.AddCommand(pullCmd)
+	return policyCmd
 }
 
 func newCloudCmd() *cobra.Command {
@@ -624,6 +683,25 @@ func newTwinCmd() *cobra.Command {
 	addCmd.Flags().StringVar(&dataDir, "data-dir", defaultDataDir(), "TwinBox data directory")
 	addCmd.Flags().StringVar(&sandbox, "sandbox", "default", "Sandbox identifier")
 
-	twinCmd.AddCommand(listCmd, addCmd)
+	var connectName string
+	connectCmd := &cobra.Command{
+		Use:   "connect <salesforce|jira|okta>",
+		Short: "Provision a hosted SQLite Durable Object Enterprise Twin on TwinBox Cloud",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			adapter := cloud.NewAdapter(dataDir)
+			sbx, err := adapter.ConnectEnterpriseTwin(args[0], connectName)
+			if err != nil {
+				return err
+			}
+			b, _ := json.MarshalIndent(sbx, "", "  ")
+			fmt.Println(string(b))
+			return nil
+		},
+	}
+	connectCmd.Flags().StringVar(&connectName, "name", "", "Optional sandbox name")
+	connectCmd.Flags().StringVar(&dataDir, "data-dir", defaultDataDir(), "TwinBox data directory")
+
+	twinCmd.AddCommand(listCmd, addCmd, connectCmd)
 	return twinCmd
 }

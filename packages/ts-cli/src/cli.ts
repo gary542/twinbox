@@ -380,14 +380,26 @@ export function createCliProgram(): Command {
   // --- login ---
   program
     .command("login")
-    .description("Authenticate with TwinBox Cloud or enable offline Demo Preview mode")
+    .description("Authenticate with TwinBox Cloud (GitHub Device Flow / token) or Demo Preview")
     .option("--demo", "Sign in with offline TwinBox Cloud Demo Preview mode", false)
+    .option("--device", "Authenticate via browser GitHub Device-Code flow", false)
     .option("--token <token>", "TwinBox Cloud API token")
     .option("--email <email>", "User email address")
     .option("--cloud-url <url>", "Custom TwinBox Cloud base URL")
     .option("-d, --data-dir <dir>", "Data directory", ".twinbox")
-    .action((opts) => {
+    .action(async (opts) => {
       const cloud = new CloudAdapter(opts.dataDir);
+      if (opts.device) {
+        const cloudUrl = opts.cloudUrl || process.env.TWINBOX_CLOUD_URL || "https://cloud.twinbox.dev";
+        const started = await cloud.startDeviceLogin(cloudUrl);
+        console.log(`Authorize TwinBox CLI in your browser:`);
+        console.log(`  URL  : ${started.verification_uri_complete}`);
+        console.log(`  Code : ${started.user_code}`);
+        const session = await cloud.pollDeviceLogin(cloudUrl, started.device_code);
+        console.log(`Authenticated with TwinBox Cloud (${session.mode})`);
+        console.log(`  User : ${session.user?.email}`);
+        return;
+      }
       const session = cloud.login({
         demo: opts.demo || !opts.token,
         token: opts.token,
@@ -404,14 +416,17 @@ export function createCliProgram(): Command {
     .command("share")
     .argument("[runId]", "Run ID to share", "latest")
     .option("-u, --url <serverUrl>", "Running TwinBox server URL")
+    .option("--visibility <vis>", "Link visibility: unlisted | private", "unlisted")
+    .option("--title <title>", "Optional replay title")
+    .option("-s, --sandbox <id>", "Sandbox ID", "default")
     .option("-d, --data-dir <dir>", "Data directory", ".twinbox")
-    .description("Generate a shareable trace permalink (requires login)")
+    .description("Upload client-redacted traces to TwinBox Cloud and print a replay permalink")
     .action(async (runId: string, opts) => {
       if (opts.url) {
         const res = await fetch(`${opts.url.replace(/\/+$/, "")}/api/v1/cloud/share`, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ runId }),
+          body: JSON.stringify({ runId, title: opts.title, visibility: opts.visibility }),
         });
         const data = (await res.json()) as {
           ok?: boolean;
@@ -427,13 +442,49 @@ export function createCliProgram(): Command {
         return;
       }
 
+      let traces: unknown[] = [];
+      try {
+        const store = new SqliteStore(opts.dataDir, opts.sandbox);
+        traces = store.listTraces({ limit: 100 });
+        store.close();
+      } catch {
+        // optional if no local DB yet
+      }
+
       const cloud = new CloudAdapter(opts.dataDir);
-      const res = await cloud.shareRun({ runId });
-      if (res.requiresLogin) {
-        console.error(res.message);
+      const res = await cloud.shareRun({
+        runId,
+        title: opts.title,
+        visibility: opts.visibility === "private" ? "private" : "unlisted",
+        traces,
+      });
+      if (!res.ok || res.requiresLogin) {
+        console.error(res.message ?? "Share failed");
         process.exit(1);
       }
       console.log(`Shareable trace URL: ${res.shareUrl}`);
+      if (typeof res.redactedCount === "number") {
+        console.log(`  Secrets auto-redacted: ${res.redactedCount}`);
+      }
+    });
+
+  // --- policy ---
+  const policyCmd = program.command("policy").description("Sync and manage organization guardrail policies");
+  policyCmd
+    .command("pull")
+    .option("-o, --out <path>", "Output policy YAML path", "policy.yaml")
+    .option("-d, --data-dir <dir>", "Data directory", ".twinbox")
+    .description("Pull active organization policy.yaml from TwinBox Cloud")
+    .action(async (opts) => {
+      const cloud = new CloudAdapter(opts.dataDir);
+      const res = await cloud.pullOrgPolicy();
+      if (!res.ok || !res.yaml) {
+        console.error(res.error ?? "Failed to pull Org Policy");
+        process.exit(1);
+      }
+      const target = path.resolve(opts.out);
+      fs.writeFileSync(target, res.yaml, "utf-8");
+      console.log(`Synced Org Policy '${res.name}' (v${res.version}) -> ${target}`);
     });
 
   // --- cloud ---
@@ -499,6 +550,22 @@ export function createCliProgram(): Command {
       }
       console.error(`Provide --spec <path> to compile custom twin '${name}'.`);
       process.exit(1);
+    });
+
+  twinCmd
+    .command("connect")
+    .argument("<twin>", "Enterprise twin to provision on TwinBox Cloud (salesforce|jira|okta)")
+    .option("--name <name>", "Optional sandbox name")
+    .option("-d, --data-dir <dir>", "Data directory", ".twinbox")
+    .description("Provision a hosted SQLite Durable Object Enterprise Twin on TwinBox Cloud")
+    .action(async (twin: string, opts) => {
+      const cloud = new CloudAdapter(opts.dataDir);
+      const res = await cloud.connectEnterpriseTwin(twin, opts.name);
+      if (!res.ok || !res.sandbox) {
+        console.error(res.error ?? "Failed to connect enterprise twin");
+        process.exit(1);
+      }
+      console.log(JSON.stringify(res.sandbox, null, 2));
     });
 
   twinCmd

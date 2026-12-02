@@ -161,8 +161,10 @@ Both editions implement the exact same CLI surface:
 | `twinbox guard --policy <yaml> --upstream <url\|cmd>` | Run live Streamable HTTP / stdio MCP policy guardrail proxy |
 | `twinbox snapshot <label>` | Capture `<10ms` WAL-checkpointed SQLite snapshot |
 | `twinbox reset <label>` | Atomically roll back sandbox state to a snapshot |
-| `twinbox login [--demo]` / `twinbox share <run-id>` / `twinbox cloud status` | Open-Core Cloud preview login & shareable trace permalinks |
-| `twinbox twin add <name> [--spec <path>]` | Register a compiled or catalog twin |
+| `twinbox login [--device] [--demo]` | Authenticate CLI via RFC 8628 device-code flow (or offline demo preview) |
+| `twinbox share <run-id> [--visibility unlisted\|private]` | Client-side DLP-redact and upload a trace replay permalink to TwinBox Cloud |
+| `twinbox policy pull [--output <yaml>]` | Pull active organization `policy.yaml` from TwinBox Cloud for CI or `twinbox guard` |
+| `twinbox twin add <name> [--spec <path>]` / `twinbox twin connect <salesforce\|jira\|okta>` | Register a local compiled twin or provision a hosted Enterprise Twin sandbox |
 
 ---
 

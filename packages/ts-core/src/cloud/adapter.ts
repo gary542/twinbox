@@ -61,6 +61,50 @@ export const ENTERPRISE_TWIN_CATALOG: EnterpriseTwinCatalogItem[] = [
   },
 ];
 
+const CLIENT_DLP_PATTERNS: Array<{ label: string; regex: RegExp }> = [
+  { label: "STRIPE_KEY", regex: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}\b/g },
+  { label: "GITHUB_TOKEN", regex: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b/g },
+  { label: "GITHUB_PAT", regex: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g },
+  { label: "SLACK_TOKEN", regex: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g },
+  { label: "AWS_ACCESS_KEY", regex: /\bAKIA[0-9A-Z]{16}\b/g },
+  { label: "TWINBOX_TOKEN", regex: /\btbx_(?:live|demo|pat)_[A-Za-z0-9_-]{8,}\b/g },
+  { label: "BEARER_TOKEN", regex: /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b/gi },
+];
+
+export function redactSecretsForCloud<T>(value: T): { value: T; count: number } {
+  if (typeof value === "string") {
+    let out: string = value;
+    let count = 0;
+    for (const pat of CLIENT_DLP_PATTERNS) {
+      out = out.replace(pat.regex, () => {
+        count += 1;
+        return `[REDACTED:${pat.label}]`;
+      });
+    }
+    return { value: out as unknown as T, count };
+  }
+  if (Array.isArray(value)) {
+    let total = 0;
+    const arr = value.map((item) => {
+      const r = redactSecretsForCloud(item);
+      total += r.count;
+      return r.value;
+    });
+    return { value: arr as unknown as T, count: total };
+  }
+  if (value && typeof value === "object") {
+    let total = 0;
+    const obj: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      const r = redactSecretsForCloud(v);
+      total += r.count;
+      obj[k] = r.value;
+    }
+    return { value: obj as T, count: total };
+  }
+  return { value, count: 0 };
+}
+
 export class CloudAdapter {
   private readonly sessionPath: string;
   private readonly defaultCloudUrl: string;
@@ -142,15 +186,126 @@ export class CloudAdapter {
     return this.getSession();
   }
 
+  public async startDeviceLogin(cloudUrl?: string): Promise<{
+    device_code: string;
+    user_code: string;
+    verification_uri: string;
+    verification_uri_complete: string;
+    expires_in: number;
+    interval: number;
+  }> {
+    const base = (cloudUrl || this.defaultCloudUrl).replace(/\/+$/, "");
+    const res = await fetch(`${base}/v1/auth/device/start`, { method: "POST" });
+    if (!res.ok) throw new Error(`Device login start failed (HTTP ${res.status})`);
+    return (await res.json()) as {
+      device_code: string;
+      user_code: string;
+      verification_uri: string;
+      verification_uri_complete: string;
+      expires_in: number;
+      interval: number;
+    };
+  }
+
+  public async pollDeviceLogin(
+    cloudUrl: string,
+    deviceCode: string,
+    timeoutMs = 120_000,
+    intervalMs = 1000,
+  ): Promise<CloudSession> {
+    const base = cloudUrl.replace(/\/+$/, "");
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const res = await fetch(`${base}/v1/auth/device/poll`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ device_code: deviceCode }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        status?: string;
+        access_token?: string;
+        user?: { email?: string; name?: string; plan?: string };
+        error?: string;
+      };
+      if (data.status === "approved" && data.access_token) {
+        return this.login({
+          demo: false,
+          token: data.access_token,
+          email: data.user?.email || "user@twinbox.dev",
+          cloudUrl: base,
+        });
+      }
+      if (data.status === "expired" || data.status === "consumed") {
+        throw new Error(`Device login failed: ${data.error || data.status}`);
+      }
+      await new Promise((r) => setTimeout(r, intervalMs));
+    }
+    throw new Error("Timed out waiting for browser device authorization.");
+  }
+
+  public async pullOrgPolicy(): Promise<{ ok: boolean; name?: string; version?: number; yaml?: string; error?: string; status?: number }> {
+    const session = this.getSession();
+    if (!session.authenticated || session.mode !== "cloud") {
+      return { ok: false, error: "Sign in to TwinBox Cloud (`twinbox login --cloud-url ...`) to sync Org Policies." };
+    }
+    const base = session.cloudUrl.replace(/\/+$/, "");
+    const res = await fetch(`${base}/v1/policies/active`, {
+      headers: { authorization: `Bearer ${session.token ?? ""}` },
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      name?: string;
+      version?: number;
+      yaml?: string;
+      error?: string;
+    };
+    return { ...data, ok: res.ok && Boolean(data.ok), status: res.status };
+  }
+
+  public async connectEnterpriseTwin(
+    twinType: string,
+    name?: string,
+  ): Promise<{
+    ok: boolean;
+    status?: number;
+    sandbox?: { id: string; twinType: string; name: string; mcpUrl: string; restBaseUrl: string };
+    error?: string;
+  }> {
+    const session = this.getSession();
+    if (!session.authenticated || session.mode !== "cloud") {
+      return { ok: false, error: "Sign in to TwinBox Cloud first (`twinbox login --cloud-url ...`)." };
+    }
+    const base = session.cloudUrl.replace(/\/+$/, "");
+    const res = await fetch(`${base}/v1/sandboxes`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${session.token ?? ""}`,
+      },
+      body: JSON.stringify({ twinType, name }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      sandbox?: { id: string; twinType: string; name: string; mcpUrl: string; restBaseUrl: string };
+      error?: string;
+    };
+    return { ...data, ok: res.ok && Boolean(data.ok), status: res.status };
+  }
+
   public async shareRun(params: {
     runId?: string;
     title?: string;
+    visibility?: "unlisted" | "private";
     summary?: unknown;
+    traces?: unknown[];
+    stateDiff?: unknown;
   }): Promise<{
     ok: boolean;
     requiresLogin?: boolean;
     shareUrl?: string;
     shareId?: string;
+    redactedCount?: number;
+    expiresAt?: string;
     mode?: string;
     message?: string;
   }> {
@@ -166,9 +321,18 @@ export class CloudAdapter {
     const shareId = `sh_${crypto.randomBytes(6).toString("hex")}`;
     const runSlug = params.runId || "latest";
 
-    if (session.mode === "cloud" && process.env.TWINBOX_CLOUD_URL) {
+    // Client-side DLP redaction BEFORE any bytes leave the local machine!
+    const safeTraces = redactSecretsForCloud(params.traces ?? []);
+    const safeSummary = redactSecretsForCloud(params.summary ?? {});
+    const safeDiff = redactSecretsForCloud(params.stateDiff ?? null);
+    const safeTitle = redactSecretsForCloud(params.title ?? `TwinBox Run ${runSlug}`);
+    const clientRedactedCount =
+      safeTraces.count + safeSummary.count + safeDiff.count + safeTitle.count;
+
+    if (session.mode === "cloud") {
       try {
-        const res = await fetch(`${session.cloudUrl.replace(/\/+$/, "")}/v1/shares`, {
+        const base = session.cloudUrl.replace(/\/+$/, "");
+        const res = await fetch(`${base}/v1/shares`, {
           method: "POST",
           headers: {
             "content-type": "application/json",
@@ -176,21 +340,37 @@ export class CloudAdapter {
           },
           body: JSON.stringify({
             runId: runSlug,
-            title: params.title ?? `TwinBox Run ${runSlug}`,
-            summary: params.summary ?? {},
+            title: safeTitle.value,
+            visibility: params.visibility ?? "unlisted",
+            summary: safeSummary.value,
+            traces: safeTraces.value,
+            stateDiff: safeDiff.value,
           }),
         });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          shareUrl?: string;
+          shareId?: string;
+          redactedCount?: number;
+          expiresAt?: string;
+          error?: string;
+        };
         if (res.ok) {
-          const data = (await res.json()) as { shareUrl?: string; shareId?: string };
           return {
             ok: true,
             requiresLogin: false,
             shareId: data.shareId ?? shareId,
-            shareUrl:
-              data.shareUrl ?? `${session.cloudUrl.replace(/\/+$/, "")}/s/${shareId}?run=${encodeURIComponent(runSlug)}`,
+            shareUrl: data.shareUrl ?? `${base}/s/${data.shareId ?? shareId}`,
+            redactedCount: clientRedactedCount + (data.redactedCount ?? 0),
+            expiresAt: data.expiresAt,
             mode: "cloud",
           };
         }
+        return {
+          ok: false,
+          mode: "cloud",
+          message: data.error || `TwinBox Cloud share failed (HTTP ${res.status})`,
+        };
       } catch {
         // Fall through to local preview URL if hosted endpoint is unreachable
       }
@@ -202,6 +382,7 @@ export class CloudAdapter {
       requiresLogin: false,
       shareId,
       shareUrl: `${base}/preview/runs/${encodeURIComponent(runSlug)}/${shareId}`,
+      redactedCount: clientRedactedCount,
       mode: session.mode,
     };
   }
