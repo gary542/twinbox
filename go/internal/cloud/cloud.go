@@ -377,6 +377,45 @@ func (a *Adapter) ConnectEnterpriseTwin(twinType, name string) (*CloudSandboxInf
 	return data.Sandbox, nil
 }
 
+type PublishCertResponse struct {
+	OK        bool   `json:"ok"`
+	CertID    string `json:"certId"`
+	VerifyURL string `json:"verifyUrl"`
+	Error     string `json:"error,omitempty"`
+}
+
+func (a *Adapter) PublishCertificate(certObj any, visibility string) (*PublishCertResponse, error) {
+	a.mu.Lock()
+	_ = a.load()
+	sess := a.session
+	a.mu.Unlock()
+
+	if !sess.Authenticated || sess.Mode != "cloud" {
+		return nil, fmt.Errorf("sign in to TwinBox Cloud first (`twinbox login --device`)")
+	}
+	if visibility == "" {
+		visibility = "unlisted"
+	}
+	payload, _ := json.Marshal(map[string]any{"certificate": certObj, "visibility": visibility})
+	req, _ := http.NewRequest(http.MethodPost, strings.TrimRight(sess.CloudURL, "/")+"/v1/certifications", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+sess.Token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var out PublishCertResponse
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	if resp.StatusCode >= 400 || !out.OK {
+		if out.Error == "" {
+			out.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		}
+		return &out, fmt.Errorf("%s", out.Error)
+	}
+	return &out, nil
+}
+
 func (a *Adapter) Share(runID, title string) ShareResponse {
 	return a.ShareWithTraces(runID, title, "unlisted", nil)
 }

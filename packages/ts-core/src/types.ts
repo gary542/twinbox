@@ -143,6 +143,16 @@ export interface TraceRow {
   policy_decision: string;
   policy_rule_id: string;
   policy_message: string;
+  prev_hash?: string;
+  entry_hash?: string;
+}
+
+export interface TraceChainVerification {
+  valid: boolean;
+  total: number;
+  tipHash: string;
+  brokenAtSeq?: number;
+  reason?: string;
 }
 
 export interface RunRow {

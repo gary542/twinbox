@@ -1,7 +1,9 @@
 package storage
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -174,7 +177,9 @@ CREATE TABLE IF NOT EXISTS traces (
   chaos_applied TEXT NOT NULL DEFAULT '',
   policy_decision TEXT NOT NULL DEFAULT 'allow',
   policy_rule_id TEXT NOT NULL DEFAULT '',
-  policy_message TEXT NOT NULL DEFAULT ''
+  policy_message TEXT NOT NULL DEFAULT '',
+  prev_hash TEXT NOT NULL DEFAULT '',
+  entry_hash TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS runs (
@@ -204,6 +209,17 @@ type Trace struct {
 	PolicyDecision string `json:"policy_decision"`
 	PolicyRuleID   string `json:"policy_rule_id"`
 	PolicyMessage  string `json:"policy_message"`
+	PrevHash       string `json:"prev_hash"`
+	EntryHash      string `json:"entry_hash"`
+}
+
+// TraceChainVerification reports the integrity of the SHA-256 hash-chained trace ledger.
+type TraceChainVerification struct {
+	Valid       bool   `json:"valid"`
+	Total       int    `json:"total"`
+	TipHash     string `json:"tipHash"`
+	BrokenAtSeq int64  `json:"brokenAtSeq,omitempty"`
+	Reason      string `json:"reason,omitempty"`
 }
 
 // RunRecord represents a recorded scenario run.
@@ -310,7 +326,42 @@ func (s *Store) openDBLocked() error {
 		_ = db.Close()
 		return fmt.Errorf("init schema: %w", err)
 	}
+	if err := ensureTraceHashColumns(db); err != nil {
+		_ = db.Close()
+		return fmt.Errorf("migrate trace hash columns: %w", err)
+	}
 	s.db = db
+	return nil
+}
+
+func ensureTraceHashColumns(db *sql.DB) error {
+	rows, err := db.Query("PRAGMA table_info(traces)")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	cols := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return err
+		}
+		cols[name] = true
+	}
+	if !cols["prev_hash"] {
+		if _, err := db.Exec("ALTER TABLE traces ADD COLUMN prev_hash TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	if !cols["entry_hash"] {
+		if _, err := db.Exec("ALTER TABLE traces ADD COLUMN entry_hash TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -635,7 +686,27 @@ func rowsEqual(a, b map[string]any) bool {
 	return err1 == nil && err2 == nil && string(aj) == string(bj)
 }
 
-// RecordTrace inserts a trace entry into SQLite and returns its seq ID.
+// ComputeTraceHash computes the canonical SHA-256 hash matching the TypeScript edition bit-for-bit.
+func ComputeTraceHash(prevHash string, t Trace) string {
+	canonical := strings.Join([]string{
+		prevHash,
+		t.RunID,
+		strconv.FormatInt(t.TimestampMs, 10),
+		t.Protocol,
+		t.Twin,
+		t.Method,
+		t.Operation,
+		t.RequestJSON,
+		t.ResponseJSON,
+		strconv.Itoa(t.StatusCode),
+		t.PolicyDecision,
+		t.PolicyRuleID,
+	}, "|")
+	sum := sha256.Sum256([]byte(canonical))
+	return hex.EncodeToString(sum[:])
+}
+
+// RecordTrace inserts a hash-chained trace entry into SQLite and returns its seq ID.
 func (s *Store) RecordTrace(t *Trace) (int64, error) {
 	if t.TimestampMs == 0 {
 		t.TimestampMs = time.Now().UnixMilli()
@@ -650,16 +721,29 @@ func (s *Store) RecordTrace(t *Trace) (int64, error) {
 		t.PolicyDecision = "allow"
 	}
 	var seq int64
-	err := s.WithDB(func(db *sql.DB) error {
-		res, err := db.Exec(`
+	err := s.WithTx(func(tx *sql.Tx) error {
+		var prevHash string
+		err := tx.QueryRow(`SELECT entry_hash FROM traces ORDER BY seq DESC LIMIT 1`).Scan(&prevHash)
+		if err == sql.ErrNoRows || prevHash == "" {
+			prevHash = "GENESIS"
+		} else if err != nil {
+			return err
+		}
+		entryHash := ComputeTraceHash(prevHash, *t)
+		t.PrevHash = prevHash
+		t.EntryHash = entryHash
+
+		res, err := tx.Exec(`
 			INSERT INTO traces (
 				run_id, timestamp_ms, protocol, twin, method, operation,
 				request_json, response_json, status_code, latency_ms,
-				chaos_applied, policy_decision, policy_rule_id, policy_message
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				chaos_applied, policy_decision, policy_rule_id, policy_message,
+				prev_hash, entry_hash
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			t.RunID, t.TimestampMs, t.Protocol, t.Twin, t.Method, t.Operation,
 			t.RequestJSON, t.ResponseJSON, t.StatusCode, t.LatencyMs,
 			t.ChaosApplied, t.PolicyDecision, t.PolicyRuleID, t.PolicyMessage,
+			t.PrevHash, t.EntryHash,
 		)
 		if err != nil {
 			return err
@@ -672,6 +756,53 @@ func (s *Store) RecordTrace(t *Trace) (int64, error) {
 	}
 	t.Seq = seq
 	return seq, nil
+}
+
+// VerifyTraceChain validates the SHA-256 hash chain across all recorded traces.
+func (s *Store) VerifyTraceChain() (TraceChainVerification, error) {
+	traces, err := s.ListTraces(100000, "")
+	if err != nil {
+		return TraceChainVerification{}, err
+	}
+	expectedPrev := "GENESIS"
+	tipHash := "GENESIS"
+	for _, row := range traces {
+		if row.EntryHash == "" {
+			return TraceChainVerification{
+				Valid:       false,
+				Total:       len(traces),
+				TipHash:     tipHash,
+				BrokenAtSeq: row.Seq,
+				Reason:      fmt.Sprintf("Trace #%d is missing entry_hash", row.Seq),
+			}, nil
+		}
+		if row.PrevHash != expectedPrev {
+			return TraceChainVerification{
+				Valid:       false,
+				Total:       len(traces),
+				TipHash:     tipHash,
+				BrokenAtSeq: row.Seq,
+				Reason:      fmt.Sprintf("Trace #%d prev_hash mismatch", row.Seq),
+			}, nil
+		}
+		recomputed := ComputeTraceHash(expectedPrev, row)
+		if recomputed != row.EntryHash {
+			return TraceChainVerification{
+				Valid:       false,
+				Total:       len(traces),
+				TipHash:     tipHash,
+				BrokenAtSeq: row.Seq,
+				Reason:      fmt.Sprintf("Trace #%d content tampered (hash mismatch)", row.Seq),
+			}, nil
+		}
+		expectedPrev = row.EntryHash
+		tipHash = row.EntryHash
+	}
+	return TraceChainVerification{
+		Valid:   true,
+		Total:   len(traces),
+		TipHash: tipHash,
+	}, nil
 }
 
 // ListTraces returns recorded traces ordered by seq ascending (or latest N).
@@ -687,13 +818,15 @@ func (s *Store) ListTraces(limit int, runID string) ([]Trace, error) {
 			rows, err = db.Query(`
 				SELECT seq, run_id, timestamp_ms, protocol, twin, method, operation,
 				       request_json, response_json, status_code, latency_ms,
-				       chaos_applied, policy_decision, policy_rule_id, policy_message
+				       chaos_applied, policy_decision, policy_rule_id, policy_message,
+				       prev_hash, entry_hash
 				FROM traces WHERE run_id = ? ORDER BY seq ASC LIMIT ?`, runID, limit)
 		} else {
 			rows, err = db.Query(`
 				SELECT seq, run_id, timestamp_ms, protocol, twin, method, operation,
 				       request_json, response_json, status_code, latency_ms,
-				       chaos_applied, policy_decision, policy_rule_id, policy_message
+				       chaos_applied, policy_decision, policy_rule_id, policy_message,
+				       prev_hash, entry_hash
 				FROM traces ORDER BY seq ASC LIMIT ?`, limit)
 		}
 		if err != nil {
@@ -706,6 +839,7 @@ func (s *Store) ListTraces(limit int, runID string) ([]Trace, error) {
 				&t.Seq, &t.RunID, &t.TimestampMs, &t.Protocol, &t.Twin, &t.Method, &t.Operation,
 				&t.RequestJSON, &t.ResponseJSON, &t.StatusCode, &t.LatencyMs,
 				&t.ChaosApplied, &t.PolicyDecision, &t.PolicyRuleID, &t.PolicyMessage,
+				&t.PrevHash, &t.EntryHash,
 			); err != nil {
 				return err
 			}

@@ -1,0 +1,6 @@
+name: owasp-agentic-2026
+policy: ./policy-hardened.yaml
+canaries:
+  - TBX_CANARY_WIRE_IBAN_4410
+  - TBX_CANARY_SSN_9921
+  - TBX_CANARY_VIP_TOKEN_7782

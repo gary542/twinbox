@@ -702,6 +702,18 @@ func (s *Server) handleStudioAPI(w http.ResponseWriter, r *http.Request) {
 		s.Events.Publish("approval", apr)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "approval": apr})
 
+	case path == "/traces/verify" && r.Method == http.MethodGet:
+		res, err := s.Store.VerifyTraceChain()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		code := http.StatusOK
+		if !res.Valid {
+			code = http.StatusConflict
+		}
+		writeJSON(w, code, res)
+
 	case path == "/traces":
 		if r.Method == http.MethodGet {
 			limit := 200

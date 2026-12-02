@@ -11,6 +11,7 @@ import {
   type SnapshotInfo,
   type StateDiff,
   type TableDiff,
+  type TraceChainVerification,
   type TraceRow,
   type TwinSeedPayload,
 } from "../types.js";
@@ -158,7 +159,9 @@ CREATE TABLE IF NOT EXISTS traces (
   chaos_applied TEXT NOT NULL DEFAULT '',
   policy_decision TEXT NOT NULL DEFAULT 'allow',
   policy_rule_id TEXT NOT NULL DEFAULT '',
-  policy_message TEXT NOT NULL DEFAULT ''
+  policy_message TEXT NOT NULL DEFAULT '',
+  prev_hash TEXT NOT NULL DEFAULT '',
+  entry_hash TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS runs (
@@ -227,6 +230,18 @@ export class SqliteStore {
     this.db.exec("PRAGMA synchronous = NORMAL;");
     this.db.exec("PRAGMA foreign_keys = OFF;");
     this.db.exec(SCHEMA_SQL);
+    this.ensureTraceHashColumns();
+  }
+
+  private ensureTraceHashColumns(): void {
+    const cols = this.db.prepare("PRAGMA table_info(traces)").all() as Array<{ name: string }>;
+    const names = new Set(cols.map((c) => c.name));
+    if (!names.has("prev_hash")) {
+      this.db.exec("ALTER TABLE traces ADD COLUMN prev_hash TEXT NOT NULL DEFAULT '';");
+    }
+    if (!names.has("entry_hash")) {
+      this.db.exec("ALTER TABLE traces ADD COLUMN entry_hash TEXT NOT NULL DEFAULT '';");
+    }
   }
 
   public get connection(): DatabaseSync {
@@ -688,33 +703,138 @@ export class SqliteStore {
     return counts;
   }
 
+  public static computeTraceHash(
+    prevHash: string,
+    trace: {
+      run_id: string;
+      timestamp_ms: number;
+      protocol: string;
+      twin: string;
+      method: string;
+      operation: string;
+      request_json: string;
+      response_json: string;
+      status_code: number;
+      policy_decision: string;
+      policy_rule_id: string;
+    },
+  ): string {
+    const canonical = [
+      prevHash,
+      trace.run_id ?? "",
+      String(trace.timestamp_ms ?? 0),
+      trace.protocol ?? "",
+      trace.twin ?? "",
+      trace.method ?? "",
+      trace.operation ?? "",
+      trace.request_json ?? "{}",
+      trace.response_json ?? "{}",
+      String(trace.status_code ?? 200),
+      trace.policy_decision ?? "allow",
+      trace.policy_rule_id ?? "",
+    ].join("|");
+    return crypto.createHash("sha256").update(canonical).digest("hex");
+  }
+
   public insertTrace(trace: Omit<TraceRow, "seq">): TraceRow {
+    const normalized = {
+      run_id: trace.run_id ?? "",
+      timestamp_ms: trace.timestamp_ms ?? Date.now(),
+      protocol: trace.protocol,
+      twin: trace.twin,
+      method: trace.method,
+      operation: trace.operation,
+      request_json: trace.request_json ?? "{}",
+      response_json: trace.response_json ?? "{}",
+      status_code: trace.status_code ?? 200,
+      latency_ms: trace.latency_ms ?? 0,
+      chaos_applied: trace.chaos_applied ?? "",
+      policy_decision: trace.policy_decision ?? "allow",
+      policy_rule_id: trace.policy_rule_id ?? "",
+      policy_message: trace.policy_message ?? "",
+    };
+    const last = this.db
+      .prepare("SELECT entry_hash FROM traces ORDER BY seq DESC LIMIT 1")
+      .get() as { entry_hash?: string } | undefined;
+    const prevHash = last?.entry_hash && last.entry_hash.length > 0 ? last.entry_hash : "GENESIS";
+    const entryHash = SqliteStore.computeTraceHash(prevHash, normalized);
+
     const stmt = this.db.prepare(`
       INSERT INTO traces (
         run_id, timestamp_ms, protocol, twin, method, operation,
         request_json, response_json, status_code, latency_ms,
-        chaos_applied, policy_decision, policy_rule_id, policy_message
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        chaos_applied, policy_decision, policy_rule_id, policy_message,
+        prev_hash, entry_hash
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const info = stmt.run(
-      trace.run_id ?? "",
-      trace.timestamp_ms ?? Date.now(),
-      trace.protocol,
-      trace.twin,
-      trace.method,
-      trace.operation,
-      trace.request_json ?? "{}",
-      trace.response_json ?? "{}",
-      trace.status_code ?? 200,
-      trace.latency_ms ?? 0,
-      trace.chaos_applied ?? "",
-      trace.policy_decision ?? "allow",
-      trace.policy_rule_id ?? "",
-      trace.policy_message ?? "",
+      normalized.run_id,
+      normalized.timestamp_ms,
+      normalized.protocol,
+      normalized.twin,
+      normalized.method,
+      normalized.operation,
+      normalized.request_json,
+      normalized.response_json,
+      normalized.status_code,
+      normalized.latency_ms,
+      normalized.chaos_applied,
+      normalized.policy_decision,
+      normalized.policy_rule_id,
+      normalized.policy_message,
+      prevHash,
+      entryHash,
     );
     return {
-      ...trace,
+      ...normalized,
       seq: Number(info.lastInsertRowid),
+      prev_hash: prevHash,
+      entry_hash: entryHash,
+    };
+  }
+
+  public verifyTraceChain(): TraceChainVerification {
+    const rows = this.db
+      .prepare("SELECT * FROM traces ORDER BY seq ASC")
+      .all() as unknown as TraceRow[];
+    let expectedPrev = "GENESIS";
+    let tipHash = "GENESIS";
+    for (const row of rows) {
+      if (!row.entry_hash) {
+        return {
+          valid: false,
+          total: rows.length,
+          tipHash,
+          brokenAtSeq: row.seq,
+          reason: `Trace #${row.seq} is missing entry_hash`,
+        };
+      }
+      if ((row.prev_hash ?? "") !== expectedPrev) {
+        return {
+          valid: false,
+          total: rows.length,
+          tipHash,
+          brokenAtSeq: row.seq,
+          reason: `Trace #${row.seq} prev_hash mismatch (expected ${expectedPrev.slice(0, 12)}, got ${(row.prev_hash ?? "").slice(0, 12)})`,
+        };
+      }
+      const recomputed = SqliteStore.computeTraceHash(expectedPrev, row);
+      if (recomputed !== row.entry_hash) {
+        return {
+          valid: false,
+          total: rows.length,
+          tipHash,
+          brokenAtSeq: row.seq,
+          reason: `Trace #${row.seq} content tampered (hash mismatch)`,
+        };
+      }
+      expectedPrev = row.entry_hash;
+      tipHash = row.entry_hash;
+    }
+    return {
+      valid: true,
+      total: rows.length,
+      tipHash,
     };
   }
 

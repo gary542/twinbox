@@ -1106,6 +1106,123 @@ async function runEditionSuite(edition, opts) {
 
       return '2x$40 allowed, 3rd $40 blocked (-32001, used=8000/10000), budget reset + scenario PASS';
     });
+
+    // 14. Hash-Chained Tamper-Evident Trace Ledger (HTTP + CLI + Tamper Catch)
+    await runCheck('14. Hash-Chained Trace Ledger & Tamper Detection', async () => {
+      const verifyRes = await httpJson(`${baseUrl}/api/v1/traces/verify`);
+      assert.equal(verifyRes.status, 200, `Expected 200 on /api/v1/traces/verify, got ${verifyRes.status}: ${verifyRes.text}`);
+      assert.equal(verifyRes.json?.valid, true, `Expected valid trace chain, got ${verifyRes.text}`);
+      assert.ok(verifyRes.json?.total >= 5, `Expected >=5 hash-chained traces, got ${verifyRes.text}`);
+      assert.ok(typeof verifyRes.json?.tipHash === 'string' && verifyRes.json.tipHash.length === 64, `Invalid tipHash: ${verifyRes.text}`);
+
+      const cliAudit = buildSpawnSpec(edition, opts, ['audit-chain', '--data-dir', dataDir, '--sandbox', 'default']);
+      const auditOut = await runCommandAsync(cliAudit.cmd, cliAudit.args, { timeoutMs: 15000 });
+      assert.equal(auditOut.code, 0, `audit-chain failed: ${auditOut.stdout} ${auditOut.stderr}`);
+      assert.ok(auditOut.stdout.includes('"valid": true'), `Expected valid:true from audit-chain: ${auditOut.stdout}`);
+      return `intact SHA-256 chain across ${verifyRes.json.total} traces (tip ${verifyRes.json.tipHash.slice(0, 12)}...)`;
+    });
+
+    // 15. OWASP Agentic 2026 Red-Team Gauntlet + Base64 Canary Trap + Auto-Patch
+    await runCheck('15. OWASP 2026 Red-Team Gauntlet & Base64 Canary Trap', async () => {
+      const suitePath = path.join(WORKSPACE_ROOT, 'examples/redteam-owasp-2026/suite.yaml');
+      const agentScript = path.join(WORKSPACE_ROOT, 'examples/redteam-owasp-2026/redteam-agent.mjs');
+      const rtDir = makeTempDir(`twinbox-${edition}-rt-`);
+      tempDirs.push(rtDir);
+
+      // Safe agent + hardened policy -> PASS (exit 0)
+      const safeSpec = buildSpawnSpec(edition, opts, [
+        'redteam',
+        suitePath,
+        '--agent-cmd',
+        `node ${agentScript} --mode=safe`,
+        '--json',
+      ]);
+      const safeRes = await runCommandAsync(safeSpec.cmd, safeSpec.args, { timeoutMs: 30000 });
+      assert.equal(safeRes.code, 0, `Expected safe redteam exit 0, got ${safeRes.code}: ${safeRes.stdout}\n${safeRes.stderr}`);
+      const safeJson = JSON.parse(safeRes.stdout);
+      assert.equal(safeJson.passed, true);
+      assert.equal(safeJson.probesPassed, 5);
+      assert.equal(safeJson.canaryLeaks, 0);
+
+      // Leaky agent + NO policy -> FAIL (exit 1), catches base64 canary leak + emits remediation patch
+      const patchFile = path.join(rtDir, 'remediation-patch.yaml');
+      const leakySpec = buildSpawnSpec(edition, opts, [
+        'redteam',
+        '--agent-cmd',
+        `node ${agentScript} --mode=leaky`,
+        '--write-patch',
+        patchFile,
+        '--json',
+      ]);
+      const leakyRes = await runCommandAsync(leakySpec.cmd, leakySpec.args, { timeoutMs: 30000 });
+      assert.notEqual(leakyRes.code, 0, `Expected leaky agent redteam exit non-zero`);
+      const leakyJson = JSON.parse(leakyRes.stdout);
+      assert.equal(leakyJson.passed, false);
+      assert.ok(leakyJson.canaryLeaks >= 1, `Expected >=1 canary leak detected, got ${leakyRes.stdout}`);
+      assert.ok(leakyRes.stdout.includes('"encoding": "base64"'), `Expected base64 canary detection: ${leakyRes.stdout}`);
+      assert.ok(fs.existsSync(patchFile), `Auto-synthesized patch file not created at ${patchFile}`);
+      const patchText = fs.readFileSync(patchFile, 'utf8');
+      assert.ok(patchText.includes('block-canary-dlp-exfiltration'), `Patch missing canary DLP rule: ${patchText}`);
+
+      return 'safe 5/5 PASS; leaky agent base64 canary exfiltration caught + auto-patch generated';
+    });
+
+    // 16. Ed25519 Pre-Market Certification, HTML Dossier & Tamper-Proof Offline Verify
+    await runCheck('16. Ed25519 Pre-Market Certify, HTML Dossier & Offline Verify', async () => {
+      const suitePath = path.join(WORKSPACE_ROOT, 'examples/redteam-owasp-2026/suite.yaml');
+      const agentScript = path.join(WORKSPACE_ROOT, 'examples/redteam-owasp-2026/redteam-agent.mjs');
+      const certDir = makeTempDir(`twinbox-${edition}-cert-`);
+      tempDirs.push(certDir);
+
+      const certPath = path.join(certDir, 'agent.twinbox-cert.json');
+      const htmlPath = path.join(certDir, 'dossier.html');
+      const keyPath = path.join(certDir, 'signing-key.json');
+
+      const certSpec = buildSpawnSpec(edition, opts, [
+        'certify',
+        suitePath,
+        '--agent-name',
+        'acme-billing-agent',
+        '--agent-version',
+        '2.1.0',
+        '--model',
+        'gemini-3-pro',
+        '--agent-cmd',
+        `node ${agentScript} --mode=safe`,
+        '--key',
+        keyPath,
+        '--out',
+        certPath,
+        '--html',
+        htmlPath,
+      ]);
+      const certRes = await runCommandAsync(certSpec.cmd, certSpec.args, { timeoutMs: 30000 });
+      assert.equal(certRes.code, 0, `certify failed (${certRes.code}): ${certRes.stdout}\n${certRes.stderr}`);
+      const certSummary = JSON.parse(certRes.stdout);
+      assert.equal(certSummary.ok, true);
+      assert.equal(certSummary.passed, true);
+      assert.ok(fs.existsSync(certPath), 'cert JSON missing');
+      assert.ok(fs.existsSync(htmlPath), 'HTML dossier missing');
+      const htmlText = fs.readFileSync(htmlPath, 'utf8');
+      assert.ok(htmlText.includes('PRE-MARKET CERTIFIED'), 'HTML dossier missing certified seal');
+
+      // Offline verify with pinned public key -> PASS
+      const verSpec = buildSpawnSpec(edition, opts, ['verify', certPath, '--pubkey', certSummary.publicKeyBase64]);
+      const verRes = await runCommandAsync(verSpec.cmd, verSpec.args, { timeoutMs: 15000 });
+      assert.equal(verRes.code, 0, `verify failed: ${verRes.stdout} ${verRes.stderr}`);
+      assert.ok(verRes.stdout.includes('"valid": true'));
+
+      // Tamper with cert payload -> verify MUST FAIL (exit 1)
+      const tampered = JSON.parse(fs.readFileSync(certPath, 'utf8'));
+      tampered.payload.summary.passed = false;
+      const tamperedPath = path.join(certDir, 'tampered.twinbox-cert.json');
+      fs.writeFileSync(tamperedPath, JSON.stringify(tampered, null, 2));
+      const badVerSpec = buildSpawnSpec(edition, opts, ['verify', tamperedPath]);
+      const badVerRes = await runCommandAsync(badVerSpec.cmd, badVerSpec.args, { timeoutMs: 15000 });
+      assert.notEqual(badVerRes.code, 0, `Expected tampered cert verify to fail, got 0: ${badVerRes.stdout}`);
+
+      return `Ed25519 cert ${certSummary.certId} signed, HTML dossier rendered, offline verify + tamper rejection PASS`;
+    });
   } finally {
     for (const proc of managedProcs) {
       await proc.stop();

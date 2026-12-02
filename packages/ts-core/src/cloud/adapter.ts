@@ -292,6 +292,32 @@ export class CloudAdapter {
     return { ...data, ok: res.ok && Boolean(data.ok), status: res.status };
   }
 
+  public async publishCertificate(
+    cert: unknown,
+    visibility: "public" | "unlisted" | "private" = "unlisted",
+  ): Promise<{ ok: boolean; status?: number; certId?: string; verifyUrl?: string; error?: string }> {
+    const session = this.getSession();
+    if (!session.authenticated || session.mode !== "cloud") {
+      return { ok: false, error: "Sign in to TwinBox Cloud first (`twinbox login --device`)." };
+    }
+    const base = session.cloudUrl.replace(/\/+$/, "");
+    const res = await fetch(`${base}/v1/certifications`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${session.token ?? ""}`,
+      },
+      body: JSON.stringify({ certificate: cert, visibility }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      certId?: string;
+      verifyUrl?: string;
+      error?: string;
+    };
+    return { ...data, ok: res.ok && Boolean(data.ok), status: res.status };
+  }
+
   public async shareRun(params: {
     runId?: string;
     title?: string;

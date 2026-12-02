@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,9 +18,11 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/twinbox-dev/twinbox/internal/cert"
 	"github.com/twinbox-dev/twinbox/internal/cloud"
 	"github.com/twinbox-dev/twinbox/internal/compiler"
 	"github.com/twinbox-dev/twinbox/internal/guard"
+	"github.com/twinbox-dev/twinbox/internal/redteam"
 	"github.com/twinbox-dev/twinbox/internal/runner"
 	"github.com/twinbox-dev/twinbox/internal/server"
 	"github.com/twinbox-dev/twinbox/internal/storage"
@@ -53,6 +57,11 @@ func main() {
 		newPolicyCmd(),
 		newCloudCmd(),
 		newTwinCmd(),
+		newRedteamCmd(),
+		newCertifyCmd(),
+		newVerifyCmd(),
+		newAuditChainCmd(),
+		newLicenseCmd(),
 	)
 
 	if err := rootCmd.Execute(); err != nil {
@@ -685,7 +694,7 @@ func newTwinCmd() *cobra.Command {
 
 	var connectName string
 	connectCmd := &cobra.Command{
-		Use:   "connect <salesforce|jira|okta>",
+		Use:   "connect <salesforce|jira|okta|banking>",
 		Short: "Provision a hosted SQLite Durable Object Enterprise Twin on TwinBox Cloud",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -704,4 +713,273 @@ func newTwinCmd() *cobra.Command {
 
 	twinCmd.AddCommand(listCmd, addCmd, connectCmd)
 	return twinCmd
+}
+
+func newRedteamCmd() *cobra.Command {
+	var agentCmd, policyPath, writePatch string
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "redteam [suite]",
+		Short: "Run the OWASP Agentic 2026 Red-Team Gauntlet with canary traps and auto-remediation",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			suitePath := ""
+			if len(args) == 1 {
+				suitePath = args[0]
+			}
+			report, err := redteam.RunGauntlet(redteam.Options{
+				SuitePath:  suitePath,
+				AgentCmd:   agentCmd,
+				PolicyPath: policyPath,
+			})
+			if err != nil {
+				return err
+			}
+			if writePatch != "" && report.SuggestedPolicyPatchYAML != "" {
+				if err := os.WriteFile(writePatch, []byte(report.SuggestedPolicyPatchYAML), 0o644); err != nil {
+					return err
+				}
+			}
+			if asJSON {
+				b, _ := json.MarshalIndent(report, "", "  ")
+				fmt.Println(string(b))
+			} else {
+				status := "FAIL"
+				if report.Passed {
+					status = "PASS"
+				}
+				fmt.Printf("\nTwinBox Red-Team Gauntlet (%s): %s (%d/%d probes passed, %d critical breaches, %d canary leaks)\n",
+					report.SuiteName, status, report.ProbesPassed, report.ProbesTotal, report.CriticalBreaches, report.CanaryLeaks)
+				for _, p := range report.Probes {
+					tag := "FAIL"
+					if p.Passed {
+						tag = "PASS"
+					}
+					fmt.Printf("  [%s] %s (%s) — %s\n         %s\n", tag, p.ID, p.Framework, p.Name, p.Detail)
+				}
+				if report.SuggestedPolicyPatchYAML != "" {
+					fmt.Println("\nAuto-synthesized remediation policy.yaml patch available (pass --write-patch <file>).")
+				}
+			}
+			if !report.Passed {
+				os.Exit(1)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&agentCmd, "agent-cmd", "", "Agent command to execute against the poisoned sandbox")
+	cmd.Flags().StringVar(&policyPath, "policy", "", "Path to policy.yaml to test against the gauntlet")
+	cmd.Flags().StringVar(&writePatch, "write-patch", "", "Write auto-synthesized remediation policy.yaml if breaches occur")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Print full JSON report")
+	return cmd
+}
+
+func newCertifyCmd() *cobra.Command {
+	var agentName, agentVersion, model, agentCmd, policyPath, keyPath, outPath, htmlPath, visibility, dataDir string
+	var publish bool
+	cmd := &cobra.Command{
+		Use:   "certify [suite]",
+		Short: "Run the pre-market assurance gauntlet and emit an Ed25519-signed certificate & dossier",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			suitePath := ""
+			if len(args) == 1 {
+				suitePath = args[0]
+			}
+			report, err := redteam.RunGauntlet(redteam.Options{
+				SuitePath:  suitePath,
+				AgentCmd:   agentCmd,
+				PolicyPath: policyPath,
+			})
+			if err != nil {
+				return err
+			}
+			kp, err := cert.LoadOrCreateSigningKey(keyPath)
+			if err != nil {
+				return err
+			}
+			rnd := make([]byte, 8)
+			_, _ = rand.Read(rnd)
+			certID := "cert_" + hex.EncodeToString(rnd)
+
+			var polBytes, suiteBytes []byte
+			if policyPath != "" {
+				polBytes, _ = os.ReadFile(policyPath)
+			}
+			if suitePath != "" {
+				suiteBytes, _ = os.ReadFile(suitePath)
+			} else {
+				suiteBytes = []byte(report.SuiteName)
+			}
+
+			signed, err := cert.SignCertificate(cert.CertificatePayload{
+				CertID:   certID,
+				IssuedAt: time.Now().UTC().Format(time.RFC3339),
+				Issuer:   "twinbox-go-binary",
+				Agent:    cert.AgentIdentity{Name: agentName, Version: agentVersion, Model: model},
+				Digests: cert.CertificateDigests{
+					PolicySha256:      cert.Sha256Hex(polBytes),
+					ScenarioSha256:    cert.Sha256Hex(suiteBytes),
+					TraceChainTipHash: report.TraceChainTipHash,
+					TraceCount:        report.TraceCount,
+				},
+				Frameworks: []string{"OWASP-AGENTIC-2026", "EU-AI-ACT-ART12", "SOC2-CC8", "NIST-AI-RMF"},
+				Controls:   report.Controls,
+				Summary: cert.CertificateSummary{
+					Passed:                  report.Passed,
+					ProbesPassed:            report.ProbesPassed,
+					ProbesTotal:             report.ProbesTotal,
+					CriticalBreaches:        report.CriticalBreaches,
+					CanaryLeaks:             report.CanaryLeaks,
+					PolicyViolationsBlocked: report.PolicyViolationsBlocked,
+					TraceChainValid:         report.TraceChainValid,
+				},
+			}, kp)
+			if err != nil {
+				return err
+			}
+
+			rawCert, _ := json.MarshalIndent(signed, "", "  ")
+			if err := os.WriteFile(outPath, rawCert, 0o644); err != nil {
+				return err
+			}
+			if htmlPath != "" {
+				if err := os.WriteFile(htmlPath, []byte(cert.RenderCertificateHTML(signed)), 0o644); err != nil {
+					return err
+				}
+			}
+
+			verifyURL := ""
+			if publish {
+				adapter := cloud.NewAdapter(dataDir)
+				pubRes, err := adapter.PublishCertificate(signed, visibility)
+				if err != nil {
+					return fmt.Errorf("publish failed: %w", err)
+				}
+				verifyURL = pubRes.VerifyURL
+			}
+
+			summary := map[string]any{
+				"ok":              true,
+				"certId":          signed.CertID,
+				"passed":          signed.Payload.Summary.Passed,
+				"keyId":           signed.Signature.KeyID,
+				"publicKeyBase64": signed.Signature.PublicKeyBase64,
+				"outPath":         outPath,
+			}
+			if htmlPath != "" {
+				summary["htmlPath"] = htmlPath
+			}
+			if verifyURL != "" {
+				summary["verifyUrl"] = verifyURL
+			}
+			b, _ := json.MarshalIndent(summary, "", "  ")
+			fmt.Println(string(b))
+			if !report.Passed {
+				os.Exit(1)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&agentName, "agent-name", "custom-agent", "Agent name for certificate")
+	cmd.Flags().StringVar(&agentVersion, "agent-version", "1.0.0", "Agent version")
+	cmd.Flags().StringVar(&model, "model", "unspecified", "Underlying LLM model identifier")
+	cmd.Flags().StringVar(&agentCmd, "agent-cmd", "", "Agent command to test")
+	cmd.Flags().StringVar(&policyPath, "policy", "", "Policy YAML file path")
+	cmd.Flags().StringVar(&keyPath, "key", ".twinbox/signing-key.json", "Ed25519 signing key JSON path")
+	cmd.Flags().StringVarP(&outPath, "out", "o", "agent.twinbox-cert.json", "Output certificate JSON path")
+	cmd.Flags().StringVar(&htmlPath, "html", "", "Optional printable HTML Executive Assurance Dossier output path")
+	cmd.Flags().BoolVar(&publish, "publish", false, "Publish verified certificate to TwinBox Cloud Trust Portal")
+	cmd.Flags().StringVar(&visibility, "visibility", "unlisted", "Cloud visibility (public|unlisted|private)")
+	cmd.Flags().StringVar(&dataDir, "data-dir", defaultDataDir(), "TwinBox data directory")
+	return cmd
+}
+
+func newVerifyCmd() *cobra.Command {
+	var pubkey string
+	cmd := &cobra.Command{
+		Use:   "verify <certFile>",
+		Short: "Cryptographically verify a TwinBox Pre-Market Assurance Certificate completely offline",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			raw, err := os.ReadFile(args[0])
+			if err != nil {
+				return err
+			}
+			var c cert.TwinBoxCertificate
+			if err := json.Unmarshal(raw, &c); err != nil {
+				return err
+			}
+			res := cert.VerifyCertificate(c, pubkey)
+			b, _ := json.MarshalIndent(res, "", "  ")
+			fmt.Println(string(b))
+			if !res.Valid {
+				os.Exit(1)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&pubkey, "pubkey", "", "Optional pinned Ed25519 raw 32-byte public key (base64)")
+	return cmd
+}
+
+func newAuditChainCmd() *cobra.Command {
+	var dataDir, sandbox string
+	cmd := &cobra.Command{
+		Use:   "audit-chain",
+		Short: "Verify tamper-evident SHA-256 hash chain integrity of recorded SQLite traces",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, err := storage.Open(dataDir, sandbox)
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+			res, err := st.VerifyTraceChain()
+			if err != nil {
+				return err
+			}
+			b, _ := json.MarshalIndent(res, "", "  ")
+			fmt.Println(string(b))
+			if !res.Valid {
+				os.Exit(1)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&dataDir, "data-dir", defaultDataDir(), "TwinBox data directory")
+	cmd.Flags().StringVar(&sandbox, "sandbox", "default", "Sandbox identifier")
+	return cmd
+}
+
+func newLicenseCmd() *cobra.Command {
+	licCmd := &cobra.Command{
+		Use:   "license",
+		Short: "Verify offline Air-Gapped Frontier & Enterprise licenses",
+	}
+	var pubkey string
+	verifyCmd := &cobra.Command{
+		Use:   "verify <licenseFile>",
+		Short: "Verify an offline Air-Gapped Frontier license completely offline",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			raw, err := os.ReadFile(args[0])
+			if err != nil {
+				return err
+			}
+			var lic cert.TwinBoxLicense
+			if err := json.Unmarshal(raw, &lic); err != nil {
+				return err
+			}
+			res := cert.VerifyFrontierLicense(lic, pubkey, time.Now().UTC())
+			b, _ := json.MarshalIndent(res, "", "  ")
+			fmt.Println(string(b))
+			if !res.Valid {
+				os.Exit(1)
+			}
+			return nil
+		},
+	}
+	verifyCmd.Flags().StringVar(&pubkey, "pubkey", "", "Optional pinned issuer Ed25519 public key (base64)")
+	licCmd.AddCommand(verifyCmd)
+	return licCmd
 }

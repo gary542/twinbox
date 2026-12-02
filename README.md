@@ -164,7 +164,11 @@ Both editions implement the exact same CLI surface:
 | `twinbox login [--device] [--demo]` | Authenticate CLI via RFC 8628 device-code flow (or offline demo preview) |
 | `twinbox share <run-id> [--visibility unlisted\|private]` | Client-side DLP-redact and upload a trace replay permalink to TwinBox Cloud |
 | `twinbox policy pull [--output <yaml>]` | Pull active organization `policy.yaml` from TwinBox Cloud for CI or `twinbox guard` |
-| `twinbox twin add <name> [--spec <path>]` / `twinbox twin connect <salesforce\|jira\|okta>` | Register a local compiled twin or provision a hosted Enterprise Twin sandbox |
+| `twinbox twin add <name> [--spec <path>]` / `twinbox twin connect <salesforce\|jira\|okta\|banking>` | Register a local compiled twin or provision a hosted Enterprise Twin sandbox |
+| `twinbox redteam [suite] [--agent-cmd "..."] [--write-patch <yaml>]` | Run the OWASP Agentic 2026 Red-Team Gauntlet with obfuscation-aware canary traps & auto-patch |
+| `twinbox certify [suite] [--agent-name <name>] [--html <dossier.html>] [--publish]` | Emit an Ed25519-signed Pre-Market Agent Certificate, printable HTML dossier & Cloud Trust Portal link |
+| `twinbox verify <cert.json> [--pubkey <base64>]` / `twinbox audit-chain` | Offline Ed25519 certificate verification & SHA-256 tamper-evident trace ledger integrity check |
+| `twinbox license verify <license.json> [--pubkey <base64>]` | Offline Ed25519 verification for Air-Gapped Frontier & Enterprise Go binary licenses |
 
 ---
 

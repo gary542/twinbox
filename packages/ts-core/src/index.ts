@@ -43,3 +43,5 @@ export {
   type StartServerOptions,
   type RunningTwinBoxServer,
 } from "./server/app.js";
+export * from "./cert/attestation.js";
+export * from "./redteam/gauntlet.js";

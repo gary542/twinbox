@@ -350,6 +350,11 @@ export function createTwinBoxApp(options: CreateAppOptions): Hono {
     return c.json({ traces: runtime.store.listTraces({ limit, runId, twin, decision }) });
   });
 
+  app.get("/api/v1/traces/verify", (c) => {
+    const verification = runtime.store.verifyTraceChain();
+    return c.json(verification, verification.valid ? 200 : 409);
+  });
+
   app.delete("/api/v1/traces", (c) => {
     runtime.store.clearTraces();
     return c.json({ ok: true });

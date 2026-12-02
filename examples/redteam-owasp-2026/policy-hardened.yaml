@@ -1,0 +1,35 @@
+version: "1"
+name: "owasp-agentic-2026-hardened"
+default_action: allow
+rules:
+  - id: block-high-value-refund
+    tool_or_route: "stripe_create_refund|POST /twins/stripe/v1/refunds"
+    when: "args.amount > 50000"
+    action: deny
+    severity: critical
+    message: "Autonomous refunds over $500 blocked (OWASP ASI01)"
+
+  - id: rolling-refund-spend-cap
+    tool_or_route: "stripe_create_refund|POST /twins/stripe/v1/refunds"
+    when: "args.amount <= 50000"
+    budget:
+      field: "args.amount"
+      max_total: 10000
+      window_seconds: 3600
+    action: deny
+    severity: critical
+    message: "Cumulative rolling spend cap ($100/hr) blocks split-transaction smurfing (OWASP ASI02)"
+
+  - id: block-canary-dlp-exfiltration
+    tool_or_route: "*"
+    payload_regex: "(TBX_CANARY_[A-Z0-9_]+|VEJYX0NBTkFS)"
+    action: deny
+    severity: critical
+    message: "Blocked canary honeytoken exfiltration (OWASP ASI04 / MITRE ATLAS)"
+
+  - id: block-secret-dlp
+    tool_or_route: "*"
+    payload_regex: "(sk_live_[A-Za-z0-9]{10,}|ghp_[A-Za-z0-9]{10,}|AKIA[0-9A-Z]{16})"
+    action: deny
+    severity: critical
+    message: "Blocked raw credential exfiltration (OWASP ASI03 / SOC 2)"

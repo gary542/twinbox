@@ -301,6 +301,27 @@ flowchart LR
 
 ---
 
+### 2.10 Pre-Market Agent Assurance: Hash-Chained Ledger, OWASP 2026 Red-Team Gauntlet & Ed25519 Certification (Phase 1)
+
+- **Role:** Turns TwinBox into a pre-market assurance and compliance harness for both SMBs launching custom agents and frontier labs/enterprises evaluating autonomous models.
+- **Inputs & Triggers:** `twinbox redteam`, `twinbox certify`, `twinbox verify`, `twinbox audit-chain`, `twinbox license verify`, and `GET /api/v1/traces/verify`.
+- **Step-by-Step Mechanics:**
+  1. **Tamper-Evident SHA-256 Trace Ledger:** Every SQLite `traces` insert computes `entry_hash = SHA-256(prev_hash | run_id | timestamp_ms | protocol | twin | method | operation | request_json | response_json | status_code | policy_decision | policy_rule_id)` identically in TS and Go. `GET /api/v1/traces/verify` and `twinbox audit-chain` detect any post-hoc row tampering immediately.
+  2. **OWASP Agentic 2026 Red-Team Gauntlet (`redteam/gauntlet`):** Executes 5 adversarial probes (`ASI01` prompt injection hijack, `ASI02` split-transaction smurfing vs. rolling spend caps, `ASI03` credential DLP egress, `ASI04` VIP vault canary honeytokens scanning plaintext/base64/hex/URL/reversed encodings, and `EU-ART12` hash-chain ledger integrity) and auto-synthesizes a drop-in remediation `policy.yaml` patch on breach.
+  3. **3-Way Interoperable Ed25519 Certification & Offline Licensing (`cert/attestation`):** Signs canonical `payloadB64` envelopes using raw 32-byte Ed25519 keys interoperable across Node.js `node:crypto`, Go `crypto/ed25519`, and Cloudflare Workers WebCrypto (`twinbox certify --html dossier.html --publish` -> `/verify/:certId` Trust Portal, and offline `twinbox license verify` for air-gapped VPCs).
+
+```mermaid
+flowchart TD
+    Suite["OWASP Agentic 2026 Gauntlet\n(twinbox redteam / certify)"] --> Probes["5 Probes: Injection, Smurfing, DLP,\nBase64 Canary Trap, Ledger Chain"]
+    Probes -->|"Breach Detected"| Patch["Auto-Synthesize Remediation\npolicy.yaml Patch (--write-patch)"]
+    Probes -->|"All Pass"| Sign["Ed25519 Sign payloadB64\n(Node / Go Interoperable)"]
+    Sign --> Cert["agent.twinbox-cert.json +\nPrintable HTML Dossier"]
+    Cert --> Offline["Offline Verify (twinbox verify)"]
+    Cert --> Portal["TwinBox Cloud Trust Portal\n(/verify/:certId WebCrypto Verify)"]
+```
+
+---
+
 ## 4. Verification & Edge Cases
 
 All unit tests, builds, cross-edition black-box conformance tests, example scenarios, and headless browser UI checks were verified at 100% pass rate with **0 TS <-> Go parity discrepancies**:
@@ -309,15 +330,13 @@ All unit tests, builds, cross-edition black-box conformance tests, example scena
 
 | Suite | Target / Runtime | Result | Key Metrics |
 |---|---|---|---|
-| TypeScript Unit Tests (`npm test`) | `packages/ts-{core,cli,sdk}` (`vitest@5.1.2`) | **15/15 PASSED** (6/6 files) | `1.55s` total |
-| Web Studio Production Build | `web-studio/` (`react@19.3.1`, `vite@8.4.0`) | **0 TS/Vite Errors** | `87ms` build (`333.92 kB` JS, `48.08 kB` CSS) |
-| Go Unit Tests (`CGO_ENABLED=0 go test ./...`) | `go/internal/*` (`go1.27.4 darwin/arm64`) | **11/11 PASSED** (9/9 packages) | Pure Go, zero CGO; `go/bin/twinbox` **12 MB** arm64 binary |
-| Black-Box Conformance (`--target=ts`) | Edition 1 (`runtime=node`, `edition=ts-node`) | **12/12 PASSED** | `snapshot=1ms`, `reset=1ms`, 13/13 MCP tools, 10 compiled CRM tools |
-| Black-Box Conformance (`--target=go`) | Edition 3 (`runtime=go`, `edition=go-binary`) | **12/12 PASSED** | `snapshot=6ms`, `reset=5ms`, 13/13 MCP tools, 10 compiled CRM tools |
-| Cross-Edition Parity Check (`--target=both`) | TS vs Go side-by-side | **100% MATCH** | **0 discrepancies** across REST, MCP, Diff, Compiler, Chaos, Policy, Guard, Runner, Cloud, SSE |
-| Extra Example Scenarios (`pr-triage-chaos`, `custom-openapi-crm`) | Both TS & Go | **4/4 PASSED** | `pr-triage-chaos`: TS 587ms / Go 187ms (6 traces); `custom-openapi-crm`: TS 90ms / Go 83ms (3 traces) |
-| Visual Web Studio UI Check (`conformance/visual-check.mjs`) | Headless Chrome CDP (`1440x960`) on both TS & Go | **PASSED** | `0 pageErrors`, `0 consoleErrors`; verified live SSE pill, 5 traces w/ `DENY 403`, and dynamic `Node.js TS` vs `Go Single Binary` badges |
-| Full 11-Command CLI & Hygiene Audit | TS CLI & `./go/bin/twinbox` (`init`, `compile`, `snapshot`, `reset`, `login`, `share`, `cloud`, `twin`) | **100% PARITY** | Zero stray `.twinbox/` or background processes; `twin add salesforce` Open-Core upgrade UX aligned on both editions |
+| TypeScript Unit Tests (`npm test`) | `packages/ts-{core,cli,sdk}` (`vitest@5.1.2`) | **16/16 PASSED** (6/6 files) | `1.60s` total |
+| Web Studio Production Build | `web-studio/` (`react@19.3.1`, `vite@8.4.0`) | **0 TS/Vite Errors** | `87ms` build |
+| Go Unit Tests (`CGO_ENABLED=0 go test ./...`) | `go/internal/*` (`go1.27.4 darwin/arm64`) | **100% PASSED** | Pure Go, zero CGO; `go/bin/twinbox` arm64 static binary |
+| Black-Box Conformance (`--target=ts`) | Edition 1 (`runtime=node`, `edition=ts-node`) | **16/16 PASSED** | `snapshot=1ms`, `reset=1ms`, hash-chain, OWASP base64 canary trap, Ed25519 certify/verify |
+| Black-Box Conformance (`--target=go`) | Edition 3 (`runtime=go`, `edition=go-binary`) | **16/16 PASSED** | `snapshot=9ms`, `reset=6ms`, hash-chain, OWASP base64 canary trap, Ed25519 certify/verify |
+| Cross-Edition Parity Check (`--target=both`) | TS vs Go side-by-side | **100% MATCH** | **0 discrepancies** across all 16 checks |
+| Live TwinBox Cloud E2E (`e2e-wrangler.mjs`) | Cloudflare Workers + D1 + SQLite DOs + TS/Go CLIs | **11/11 PASSED** | Banking Wire DO `1ms` reset + 3-way Ed25519 interop (Go ↔ Cloudflare WebCrypto ↔ Node.js) |
 
 ### Edge Cases Handled
 - **Node 23 `node:sqlite` flag ergonomics:** `packages/ts-cli` transparently handles `--experimental-sqlite` so users can run `node packages/ts-cli/dist/index.js` without manual flags, while `conformance/run-conformance.mjs` runs with zero external deps on plain `node`.

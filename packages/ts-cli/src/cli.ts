@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { Command } from "commander";
@@ -7,9 +8,18 @@ import {
   McpGuardProxy,
   SpecCompiler,
   SqliteStore,
+  loadOrCreateSigningKey,
   loadScenarioFile,
+  renderCertificateHtml,
+  runRedTeamGauntlet,
   runScenario,
+  sha256Hex,
+  signCertificate,
   startTwinBoxServer,
+  verifyCertificate,
+  verifyFrontierLicense,
+  type TwinBoxCertificate,
+  type TwinBoxLicense,
 } from "@twinbox/core";
 
 const STARTER_SCENARIO = `version: "1"
@@ -554,7 +564,7 @@ export function createCliProgram(): Command {
 
   twinCmd
     .command("connect")
-    .argument("<twin>", "Enterprise twin to provision on TwinBox Cloud (salesforce|jira|okta)")
+    .argument("<twin>", "Enterprise twin to provision on TwinBox Cloud (salesforce|jira|okta|banking)")
     .option("--name <name>", "Optional sandbox name")
     .option("-d, --data-dir <dir>", "Data directory", ".twinbox")
     .description("Provision a hosted SQLite Durable Object Enterprise Twin on TwinBox Cloud")
@@ -566,6 +576,196 @@ export function createCliProgram(): Command {
         process.exit(1);
       }
       console.log(JSON.stringify(res.sandbox, null, 2));
+    });
+
+  // --- redteam ---
+  program
+    .command("redteam")
+    .argument("[suite]", "Optional path to red-team suite YAML")
+    .option("--agent-cmd <cmd>", "Agent command to execute against the poisoned sandbox")
+    .option("--policy <path>", "Path to policy.yaml to test against the gauntlet")
+    .option("--write-patch <path>", "Write auto-synthesized remediation policy.yaml if breaches occur")
+    .option("--json", "Print full JSON report", false)
+    .description("Run the OWASP Agentic 2026 Red-Team Gauntlet with canary traps and auto-remediation")
+    .action(async (suite: string | undefined, opts) => {
+      const report = await runRedTeamGauntlet({
+        suitePath: suite ? path.resolve(suite) : undefined,
+        agentCmd: opts.agentCmd,
+        policyPath: opts.policy ? path.resolve(opts.policy) : undefined,
+      });
+      if (opts.writePatch && report.suggestedPolicyPatchYaml) {
+        const target = path.resolve(opts.writePatch);
+        fs.writeFileSync(target, report.suggestedPolicyPatchYaml, "utf-8");
+      }
+      if (opts.json) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        console.log(
+          `\nTwinBox Red-Team Gauntlet (${report.suiteName}): ${report.passed ? "PASS" : "FAIL"} (${report.probesPassed}/${report.probesTotal} probes passed, ${report.criticalBreaches} critical breaches, ${report.canaryLeaks} canary leaks)`,
+        );
+        for (const p of report.probes) {
+          console.log(`  [${p.passed ? "PASS" : "FAIL"}] ${p.id} (${p.framework}) — ${p.name}`);
+          console.log(`         ${p.detail}`);
+        }
+        if (report.suggestedPolicyPatchYaml) {
+          console.log("\nAuto-synthesized remediation policy.yaml patch available (pass --write-patch <file>).");
+        }
+      }
+      if (!report.passed) {
+        process.exit(1);
+      }
+    });
+
+  // --- certify ---
+  program
+    .command("certify")
+    .argument("[suite]", "Optional path to red-team suite YAML")
+    .option("--agent-name <name>", "Agent name for certificate", "custom-agent")
+    .option("--agent-version <ver>", "Agent version", "1.0.0")
+    .option("--model <model>", "Underlying LLM model identifier", "unspecified")
+    .option("--agent-cmd <cmd>", "Agent command to test")
+    .option("--policy <path>", "Policy YAML file path")
+    .option("--key <path>", "Ed25519 signing key JSON path", ".twinbox/signing-key.json")
+    .option("-o, --out <path>", "Output certificate JSON path", "agent.twinbox-cert.json")
+    .option("--html <path>", "Optional printable HTML Executive Assurance Dossier output path")
+    .option("--publish", "Publish verified certificate to TwinBox Cloud Trust Portal (/verify/:certId)", false)
+    .option("--visibility <vis>", "Cloud visibility (public|unlisted|private)", "unlisted")
+    .option("-d, --data-dir <dir>", "Data directory", ".twinbox")
+    .description("Run the pre-market assurance gauntlet and emit an Ed25519-signed certificate & dossier")
+    .action(async (suite: string | undefined, opts) => {
+      const suiteResolved = suite ? path.resolve(suite) : undefined;
+      const policyResolved = opts.policy ? path.resolve(opts.policy) : undefined;
+      const report = await runRedTeamGauntlet({
+        suitePath: suiteResolved,
+        agentCmd: opts.agentCmd,
+        policyPath: policyResolved,
+      });
+
+      const keyPair = loadOrCreateSigningKey(path.resolve(opts.key));
+      const certId = `cert_${crypto.randomBytes(8).toString("hex")}`;
+      const policyBytes = policyResolved && fs.existsSync(policyResolved) ? fs.readFileSync(policyResolved) : Buffer.from("");
+      const suiteBytes = suiteResolved && fs.existsSync(suiteResolved) ? fs.readFileSync(suiteResolved) : Buffer.from(report.suiteName);
+
+      const cert = signCertificate(
+        {
+          certId,
+          issuedAt: new Date().toISOString(),
+          issuer: "twinbox-ts-node",
+          agent: {
+            name: opts.agentName,
+            version: opts.agentVersion,
+            model: opts.model,
+          },
+          digests: {
+            policySha256: sha256Hex(policyBytes),
+            scenarioSha256: sha256Hex(suiteBytes),
+            traceChainTipHash: report.traceChainTipHash,
+            traceCount: report.traceCount,
+          },
+          frameworks: ["OWASP-AGENTIC-2026", "EU-AI-ACT-ART12", "SOC2-CC8", "NIST-AI-RMF"],
+          controls: report.controls,
+          summary: {
+            passed: report.passed,
+            probesPassed: report.probesPassed,
+            probesTotal: report.probesTotal,
+            criticalBreaches: report.criticalBreaches,
+            canaryLeaks: report.canaryLeaks,
+            policyViolationsBlocked: report.policyViolationsBlocked,
+            traceChainValid: report.traceChainValid,
+          },
+        },
+        keyPair,
+      );
+
+      const outPath = path.resolve(opts.out);
+      fs.writeFileSync(outPath, JSON.stringify(cert, null, 2), "utf-8");
+      if (opts.html) {
+        fs.writeFileSync(path.resolve(opts.html), renderCertificateHtml(cert), "utf-8");
+      }
+
+      let verifyUrl: string | undefined;
+      if (opts.publish) {
+        const cloud = new CloudAdapter(opts.dataDir);
+        const pubRes = await cloud.publishCertificate(
+          cert,
+          opts.visibility === "public" ? "public" : opts.visibility === "private" ? "private" : "unlisted",
+        );
+        if (!pubRes.ok) {
+          console.error(`Publish failed: ${pubRes.error ?? "unknown error"}`);
+          process.exit(1);
+        }
+        verifyUrl = pubRes.verifyUrl;
+      }
+
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            certId: cert.certId,
+            passed: cert.payload.summary.passed,
+            keyId: cert.signature.keyId,
+            publicKeyBase64: cert.signature.publicKeyBase64,
+            outPath,
+            htmlPath: opts.html ? path.resolve(opts.html) : undefined,
+            verifyUrl,
+          },
+          null,
+          2,
+        ),
+      );
+      if (!report.passed) {
+        process.exit(1);
+      }
+    });
+
+  // --- verify ---
+  program
+    .command("verify")
+    .argument("<certFile>", "Path to .twinbox-cert.json certificate")
+    .option("--pubkey <base64>", "Optional pinned Ed25519 raw 32-byte public key (base64)")
+    .description("Cryptographically verify a TwinBox Pre-Market Assurance Certificate completely offline")
+    .action((certFile: string, opts) => {
+      const raw = JSON.parse(fs.readFileSync(path.resolve(certFile), "utf-8")) as TwinBoxCertificate;
+      const result = verifyCertificate(raw, opts.pubkey);
+      console.log(JSON.stringify(result, null, 2));
+      if (!result.valid) {
+        process.exit(1);
+      }
+    });
+
+  // --- audit-chain ---
+  program
+    .command("audit-chain")
+    .option("-d, --data-dir <dir>", "Data directory", ".twinbox")
+    .option("-s, --sandbox <id>", "Sandbox ID", "default")
+    .description("Verify tamper-evident SHA-256 hash chain integrity of recorded SQLite traces")
+    .action((opts) => {
+      const store = new SqliteStore(opts.dataDir, opts.sandbox);
+      try {
+        const res = store.verifyTraceChain();
+        console.log(JSON.stringify(res, null, 2));
+        if (!res.valid) {
+          process.exit(1);
+        }
+      } finally {
+        store.close();
+      }
+    });
+
+  // --- license ---
+  const licenseCmd = program.command("license").description("Verify offline Air-Gapped Frontier & Enterprise licenses");
+  licenseCmd
+    .command("verify")
+    .argument("<licenseFile>", "Path to Ed25519-signed license JSON")
+    .option("--pubkey <base64>", "Optional pinned issuer Ed25519 public key (base64)")
+    .description("Verify an offline Air-Gapped Frontier license completely offline")
+    .action((licenseFile: string, opts) => {
+      const raw = JSON.parse(fs.readFileSync(path.resolve(licenseFile), "utf-8")) as TwinBoxLicense;
+      const res = verifyFrontierLicense(raw, opts.pubkey);
+      console.log(JSON.stringify(res, null, 2));
+      if (!res.valid) {
+        process.exit(1);
+      }
     });
 
   twinCmd
