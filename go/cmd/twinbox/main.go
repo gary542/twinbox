@@ -395,13 +395,24 @@ func newCompileCmd() *cobra.Command {
 }
 
 func newGuardCmd() *cobra.Command {
-	var policyPath string
-	var upstream string
-	var port int
-	var stdio bool
-	var dataDir string
-	var studioURL string
-	var recordShadow string
+	var policyPath, profile, upstream, dataDir, studioURL, recordShadow string
+	var identitySecret, allowedHostsCSV, upstreamAuthHeader, shadowAllowFieldsCSV string
+	var port, shadowRetentionDays int
+	var stdio, requireSignedIdentity, offline, shadowOmitResponses bool
+
+	splitCSV := func(raw string) []string {
+		if strings.TrimSpace(raw) == "" {
+			return nil
+		}
+		parts := strings.Split(raw, ",")
+		out := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if t := strings.TrimSpace(p); t != "" {
+				out = append(out, t)
+			}
+		}
+		return out
+	}
 
 	cmd := &cobra.Command{
 		Use:   "guard",
@@ -411,13 +422,22 @@ func newGuardCmd() *cobra.Command {
 				return fmt.Errorf("--upstream is required")
 			}
 			proxy, err := guard.NewProxy(guard.Options{
-				PolicyPath:       policyPath,
-				Upstream:         upstream,
-				Port:             port,
-				Stdio:            stdio,
-				DataDir:          dataDir,
-				StudioURL:        studioURL,
-				RecordShadowPath: recordShadow,
+				PolicyPath:            policyPath,
+				Profile:               profile,
+				Upstream:              upstream,
+				Port:                  port,
+				Stdio:                 stdio,
+				DataDir:               dataDir,
+				StudioURL:             studioURL,
+				RecordShadowPath:      recordShadow,
+				ShadowAllowFields:     splitCSV(shadowAllowFieldsCSV),
+				ShadowOmitResponses:   shadowOmitResponses,
+				ShadowRetentionDays:   shadowRetentionDays,
+				IdentitySecret:        identitySecret,
+				RequireSignedIdentity: requireSignedIdentity,
+				AllowedUpstreamHosts:  splitCSV(allowedHostsCSV),
+				UpstreamAuthHeader:    upstreamAuthHeader,
+				Offline:               offline,
 			})
 			if err != nil {
 				return err
@@ -435,12 +455,21 @@ func newGuardCmd() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&policyPath, "policy", "", "Path to policy.yaml file")
+	cmd.Flags().StringVar(&profile, "profile", "", "Runtime policy profile: dev (default) or production (fail-closed)")
 	cmd.Flags().StringVar(&upstream, "upstream", "", "Upstream MCP HTTP URL or stdio command")
 	cmd.Flags().IntVarP(&port, "port", "p", 4320, "Guard proxy HTTP port")
 	cmd.Flags().BoolVar(&stdio, "stdio", false, "Run guard proxy over stdio JSON-RPC")
 	cmd.Flags().StringVar(&dataDir, "data-dir", defaultDataDir(), "TwinBox data directory")
 	cmd.Flags().StringVar(&studioURL, "studio-url", "", "Optional TwinBox Studio URL")
-	cmd.Flags().StringVar(&recordShadow, "record-shadow", "", "Record PII-scrubbed, pseudonymized shadow traffic to JSONL")
+	cmd.Flags().StringVar(&identitySecret, "identity-secret", "", "HMAC-SHA256 secret for verifying X-TwinBox-Identity-Token")
+	cmd.Flags().BoolVar(&requireSignedIdentity, "require-signed-identity", false, "Reject unsigned/spoofed X-TwinBox-* headers")
+	cmd.Flags().StringVar(&allowedHostsCSV, "allowed-upstream-hosts", "", "Comma-separated allowlist of permitted HTTP upstream hostnames")
+	cmd.Flags().StringVar(&upstreamAuthHeader, "upstream-auth-header", "", "Credential header injected only on the guard->upstream hop (Name: Value)")
+	cmd.Flags().BoolVar(&offline, "offline", false, "Disable all outbound studio/cloud egress calls")
+	cmd.Flags().StringVar(&recordShadow, "record-shadow", "", "Record scrubbed shadow traffic to a 0600 JSONL file (opt-in)")
+	cmd.Flags().StringVar(&shadowAllowFieldsCSV, "shadow-allow-fields", "", "Schema-aware allowlist of argument fields retained in shadow recordings")
+	cmd.Flags().BoolVar(&shadowOmitResponses, "shadow-omit-responses", false, "Drop upstream response bodies from shadow recordings")
+	cmd.Flags().IntVar(&shadowRetentionDays, "shadow-retention-days", 7, "Retention window (days) stamped on shadow records")
 	return cmd
 }
 
@@ -963,7 +992,8 @@ func newCertifyCmd() *cobra.Command {
 }
 
 func newVerifyCmd() *cobra.Command {
-	var pubkey string
+	var pubkey, trustedKeyCSV string
+	var requireTrusted bool
 	cmd := &cobra.Command{
 		Use:   "verify <certFile>",
 		Short: "Cryptographically verify a TwinBox Pre-Market Assurance Certificate completely offline",
@@ -977,7 +1007,18 @@ func newVerifyCmd() *cobra.Command {
 			if err := json.Unmarshal(raw, &c); err != nil {
 				return err
 			}
-			res := cert.VerifyCertificate(c, pubkey)
+			var ring []string
+			for _, k := range strings.Split(trustedKeyCSV, ",") {
+				if t := strings.TrimSpace(k); t != "" {
+					ring = append(ring, t)
+				}
+			}
+			res := cert.VerifyCertificateWithOptions(c, cert.VerifyOptions{
+				ExpectedPublicKeyBase64: pubkey,
+				TrustedPublicKeys:       ring,
+				RequireTrustedIssuer:    requireTrusted,
+				Now:                     time.Now().UTC(),
+			})
 			b, _ := json.MarshalIndent(res, "", "  ")
 			fmt.Println(string(b))
 			if !res.Valid {
@@ -986,7 +1027,9 @@ func newVerifyCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&pubkey, "pubkey", "", "Optional pinned Ed25519 raw 32-byte public key (base64)")
+	cmd.Flags().StringVar(&pubkey, "pubkey", "", "Pinned Ed25519 raw 32-byte public key (base64)")
+	cmd.Flags().StringVar(&trustedKeyCSV, "trusted-key", "", "Comma-separated trusted issuer Ed25519 public key ring (supports rotation)")
+	cmd.Flags().BoolVar(&requireTrusted, "require-trusted-issuer", false, "Reject self-signed certificates without a matching trusted issuer key")
 	return cmd
 }
 
@@ -1023,7 +1066,8 @@ func newLicenseCmd() *cobra.Command {
 		Use:   "license",
 		Short: "Verify offline Air-Gapped Frontier & Enterprise licenses",
 	}
-	var pubkey string
+	var pubkey, trustedKeyCSV string
+	var requireTrusted bool
 	verifyCmd := &cobra.Command{
 		Use:   "verify <licenseFile>",
 		Short: "Verify an offline Air-Gapped Frontier license completely offline",
@@ -1037,7 +1081,18 @@ func newLicenseCmd() *cobra.Command {
 			if err := json.Unmarshal(raw, &lic); err != nil {
 				return err
 			}
-			res := cert.VerifyFrontierLicense(lic, pubkey, time.Now().UTC())
+			var ring []string
+			for _, k := range strings.Split(trustedKeyCSV, ",") {
+				if t := strings.TrimSpace(k); t != "" {
+					ring = append(ring, t)
+				}
+			}
+			res := cert.VerifyFrontierLicenseWithOptions(lic, cert.VerifyOptions{
+				ExpectedPublicKeyBase64: pubkey,
+				TrustedPublicKeys:       ring,
+				RequireTrustedIssuer:    requireTrusted,
+				Now:                     time.Now().UTC(),
+			})
 			b, _ := json.MarshalIndent(res, "", "  ")
 			fmt.Println(string(b))
 			if !res.Valid {
@@ -1046,7 +1101,9 @@ func newLicenseCmd() *cobra.Command {
 			return nil
 		},
 	}
-	verifyCmd.Flags().StringVar(&pubkey, "pubkey", "", "Optional pinned issuer Ed25519 public key (base64)")
+	verifyCmd.Flags().StringVar(&pubkey, "pubkey", "", "Pinned issuer Ed25519 public key (base64)")
+	verifyCmd.Flags().StringVar(&trustedKeyCSV, "trusted-key", "", "Comma-separated trusted issuer Ed25519 public key ring")
+	verifyCmd.Flags().BoolVar(&requireTrusted, "require-trusted-issuer", false, "Reject self-signed licenses without a trusted issuer key")
 	licCmd.AddCommand(verifyCmd)
 	return licCmd
 }

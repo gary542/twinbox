@@ -195,6 +195,18 @@ CREATE TABLE IF NOT EXISTS runs (
   finished_at TEXT,
   summary_json TEXT NOT NULL DEFAULT '{}'
 );
+
+CREATE TABLE IF NOT EXISTS budget_ledger (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ledger_key TEXT NOT NULL,
+  request_id TEXT NOT NULL DEFAULT '',
+  amount REAL NOT NULL,
+  ts_ms INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'committed'
+);
+
+CREATE INDEX IF NOT EXISTS idx_budget_ledger_key_ts ON budget_ledger(ledger_key, ts_ms);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_budget_ledger_req ON budget_ledger(ledger_key, request_id) WHERE request_id != '';
 `
 
 // Trace represents a recorded HTTP, MCP, or GraphQL call trace.
@@ -967,6 +979,199 @@ func (s *Store) ClearDomainTables() error {
 		}
 		return nil
 	})
+}
+
+// BudgetCheckItem describes one cumulative budget check to perform atomically.
+type BudgetCheckItem struct {
+	RuleID        string
+	LedgerKey     string
+	Delta         float64
+	MaxTotal      float64
+	WindowSeconds float64
+}
+
+// BudgetExceededInfo reports which budget rule exceeded its limit.
+type BudgetExceededInfo struct {
+	RuleID        string
+	LedgerKey     string
+	Used          float64
+	Projected     float64
+	MaxTotal      float64
+	Remaining     float64
+	WindowSeconds float64
+}
+
+// BudgetReserveResult reports the outcome of an atomic durable budget reservation.
+type BudgetReserveResult struct {
+	Allowed      bool
+	Deduplicated bool
+	Exceeded     *BudgetExceededInfo
+}
+
+// GetBudgetUsage returns cumulative active spend for ledgerKey within windowSeconds.
+func (s *Store) GetBudgetUsage(ledgerKey string, windowSeconds float64, nowMs int64) (float64, int, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return 0, 0, fmt.Errorf("storage database is closed")
+	}
+	var used float64
+	var cnt int
+	var err error
+	if windowSeconds > 0 {
+		cutoff := nowMs - int64(windowSeconds*1000)
+		err = s.db.QueryRow(
+			"SELECT COALESCE(SUM(amount), 0), COUNT(*) FROM budget_ledger WHERE ledger_key = ? AND status IN ('reserved', 'committed') AND ts_ms >= ?",
+			ledgerKey, cutoff,
+		).Scan(&used, &cnt)
+	} else {
+		err = s.db.QueryRow(
+			"SELECT COALESCE(SUM(amount), 0), COUNT(*) FROM budget_ledger WHERE ledger_key = ? AND status IN ('reserved', 'committed')",
+			ledgerKey,
+		).Scan(&used, &cnt)
+	}
+	return used, cnt, err
+}
+
+// TryReserveBudgets atomically checks and records spend across processes using SQLite BEGIN IMMEDIATE.
+func (s *Store) TryReserveBudgets(items []BudgetCheckItem, nowMs int64, requestID string, dryRun bool) (BudgetReserveResult, error) {
+	if len(items) == 0 {
+		return BudgetReserveResult{Allowed: true}, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return BudgetReserveResult{Allowed: false}, fmt.Errorf("storage database is closed")
+	}
+
+	if _, err := s.db.Exec("BEGIN IMMEDIATE;"); err != nil {
+		return BudgetReserveResult{Allowed: false}, fmt.Errorf("begin immediate budget tx: %w", err)
+	}
+	rolledBack := false
+	rollback := func() {
+		if !rolledBack {
+			_, _ = s.db.Exec("ROLLBACK;")
+			rolledBack = true
+		}
+	}
+
+	cleanReqID := strings.TrimSpace(requestID)
+	if cleanReqID != "" {
+		allDedup := true
+		for _, item := range items {
+			var existingID int64
+			err := s.db.QueryRow(
+				"SELECT id FROM budget_ledger WHERE ledger_key = ? AND request_id = ? AND status IN ('reserved', 'committed') LIMIT 1",
+				item.LedgerKey, cleanReqID,
+			).Scan(&existingID)
+			if err == sql.ErrNoRows {
+				allDedup = false
+				break
+			}
+			if err != nil {
+				rollback()
+				return BudgetReserveResult{Allowed: false}, err
+			}
+		}
+		if allDedup {
+			if _, err := s.db.Exec("COMMIT;"); err != nil {
+				rollback()
+				return BudgetReserveResult{Allowed: false}, err
+			}
+			return BudgetReserveResult{Allowed: true, Deduplicated: true}, nil
+		}
+	}
+
+	for _, item := range items {
+		var used float64
+		var err error
+		if item.WindowSeconds > 0 {
+			cutoff := nowMs - int64(item.WindowSeconds*1000)
+			err = s.db.QueryRow(
+				"SELECT COALESCE(SUM(amount), 0) FROM budget_ledger WHERE ledger_key = ? AND status IN ('reserved', 'committed') AND ts_ms >= ?",
+				item.LedgerKey, cutoff,
+			).Scan(&used)
+		} else {
+			err = s.db.QueryRow(
+				"SELECT COALESCE(SUM(amount), 0) FROM budget_ledger WHERE ledger_key = ? AND status IN ('reserved', 'committed')",
+				item.LedgerKey,
+			).Scan(&used)
+		}
+		if err != nil {
+			rollback()
+			return BudgetReserveResult{Allowed: false}, err
+		}
+		projected := used + item.Delta
+		if projected > item.MaxTotal {
+			rollback()
+			rem := item.MaxTotal - used
+			if rem < 0 {
+				rem = 0
+			}
+			return BudgetReserveResult{
+				Allowed: false,
+				Exceeded: &BudgetExceededInfo{
+					RuleID:        item.RuleID,
+					LedgerKey:     item.LedgerKey,
+					Used:          used,
+					Projected:     projected,
+					MaxTotal:      item.MaxTotal,
+					Remaining:     rem,
+					WindowSeconds: item.WindowSeconds,
+				},
+			}, nil
+		}
+	}
+
+	if !dryRun {
+		for _, item := range items {
+			if _, err := s.db.Exec(
+				"INSERT INTO budget_ledger (ledger_key, request_id, amount, ts_ms, status) VALUES (?, ?, ?, ?, 'committed')",
+				item.LedgerKey, cleanReqID, item.Delta, nowMs,
+			); err != nil {
+				rollback()
+				return BudgetReserveResult{Allowed: false}, err
+			}
+		}
+	}
+
+	if _, err := s.db.Exec("COMMIT;"); err != nil {
+		rollback()
+		return BudgetReserveResult{Allowed: false}, err
+	}
+	return BudgetReserveResult{Allowed: true}, nil
+}
+
+// RollbackBudgetRequest marks any active budget entries for requestID as rolled_back.
+func (s *Store) RollbackBudgetRequest(requestID string) (int64, error) {
+	clean := strings.TrimSpace(requestID)
+	if clean == "" {
+		return 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return 0, fmt.Errorf("storage database is closed")
+	}
+	res, err := s.db.Exec(
+		"UPDATE budget_ledger SET status = 'rolled_back' WHERE request_id = ? AND status IN ('reserved', 'committed')",
+		clean,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// ResetBudgets clears all rows from budget_ledger.
+func (s *Store) ResetBudgets() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return fmt.Errorf("storage database is closed")
+	}
+	_, err := s.db.Exec("DELETE FROM budget_ledger;")
+	return err
 }
 
 func copyFile(src, dst string) error {

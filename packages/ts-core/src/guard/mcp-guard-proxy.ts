@@ -1,19 +1,23 @@
 import fs from "node:fs";
+import crypto from "node:crypto";
 import readline from "node:readline";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import type { Server } from "node:http";
 import { Hono } from "hono";
 import { serve } from "@hono/node-server";
 import { SqliteStore } from "../storage/sqlite-store.js";
-import { PolicyEngine } from "../policy/policy-engine.js";
+import { PolicyEngine, resolvePolicyProfile } from "../policy/policy-engine.js";
+import { verifyAgentIdentityToken } from "../policy/identity.js";
 import { ApprovalQueue } from "../approvals/approval-queue.js";
 import { EventBus } from "../events/event-bus.js";
 import { ShadowRecorder } from "../shadow/shadow-recorder.js";
 import type { JsonRpcRequest, JsonRpcResponse } from "../mcp/mcp-handler.js";
+import type { PolicyProfile, SwarmContext } from "../types.js";
 
 export interface McpGuardProxyOptions {
   policyPath?: string;
   policyYaml?: string;
+  profile?: PolicyProfile;
   upstream: string;
   port?: number;
   host?: string;
@@ -23,33 +27,115 @@ export interface McpGuardProxyOptions {
   studioUrl?: string;
   approvalTimeoutMs?: number;
   recordShadowPath?: string;
+  shadowAllowFields?: string[];
+  shadowOmitResponses?: boolean;
+  shadowRetentionDays?: number;
+  /** Shared HMAC-SHA256 secret to verify X-TwinBox-Identity-Token headers. */
+  identitySecret?: string;
+  /** When true (or when identitySecret is set), rejects unsigned/spoofed X-TwinBox-* headers. */
+  requireSignedIdentity?: boolean;
+  /** Optional host allowlist for HTTP upstreams (e.g. ["127.0.0.1", "mcp.internal.corp"]). */
+  allowedUpstreamHosts?: string[];
+  /** Optional upstream credential header injected ONLY by the guard proxy (format: "Name: Value"). */
+  upstreamAuthHeader?: string;
+  /** When true (or TWINBOX_OFFLINE=1), disables all outbound studio/cloud egress calls. */
+  offline?: boolean;
+}
+
+export interface GuardRequestMeta {
+  identityToken?: string;
+  idempotencyKey?: string;
+  swarm?: SwarmContext;
+}
+
+function parseAuthHeader(raw?: string): [string, string] | undefined {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return undefined;
+  const idx = trimmed.indexOf(":");
+  if (idx <= 0) return undefined;
+  return [trimmed.slice(0, idx).trim(), trimmed.slice(idx + 1).trim()];
+}
+
+function validateUpstreamHost(upstream: string, allowlist?: string[]): void {
+  if (!allowlist || allowlist.length === 0) return;
+  if (!/^https?:\/\//i.test(upstream)) return;
+  let parsed: URL;
+  try {
+    parsed = new URL(upstream);
+  } catch {
+    throw new Error(`Invalid upstream URL "${upstream}"`);
+  }
+  const host = parsed.hostname.toLowerCase();
+  const allowed = allowlist.map((h) => h.trim().toLowerCase()).filter(Boolean);
+  if (!allowed.includes(host)) {
+    throw new Error(
+      `Upstream host "${host}" is not in allowedUpstreamHosts [${allowed.join(", ")}] (egress blocked)`,
+    );
+  }
 }
 
 interface UpstreamTransport {
-  send(request: JsonRpcRequest): Promise<JsonRpcResponse>;
+  send(request: JsonRpcRequest): Promise<{ response: JsonRpcResponse; httpStatus: number; transportError: boolean }>;
   close(): void;
 }
 
 class HttpUpstreamTransport implements UpstreamTransport {
-  constructor(private readonly url: string) {}
+  private readonly authHeader?: [string, string];
 
-  async send(request: JsonRpcRequest): Promise<JsonRpcResponse> {
-    const res = await fetch(this.url, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(request),
-    });
-    const text = await res.text();
+  constructor(
+    private readonly url: string,
+    upstreamAuthHeader?: string,
+    private readonly allowedUpstreamHosts?: string[],
+  ) {
+    validateUpstreamHost(url, allowedUpstreamHosts);
+    this.authHeader = parseAuthHeader(upstreamAuthHeader);
+  }
+
+  async send(request: JsonRpcRequest): Promise<{ response: JsonRpcResponse; httpStatus: number; transportError: boolean }> {
+    validateUpstreamHost(this.url, this.allowedUpstreamHosts);
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (this.authHeader) {
+      headers[this.authHeader[0]] = this.authHeader[1];
+    }
     try {
-      return JSON.parse(text) as JsonRpcResponse;
-    } catch {
+      const res = await fetch(this.url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(request),
+      });
+      const text = await res.text();
+      try {
+        return {
+          response: JSON.parse(text) as JsonRpcResponse,
+          httpStatus: res.status,
+          transportError: res.status >= 500,
+        };
+      } catch {
+        return {
+          response: {
+            jsonrpc: "2.0",
+            id: request.id ?? null,
+            error: {
+              code: -32603,
+              message: `Upstream returned non-JSON response (HTTP ${res.status}): ${text.slice(0, 200)}`,
+            },
+          },
+          httpStatus: res.status,
+          transportError: true,
+        };
+      }
+    } catch (err) {
       return {
-        jsonrpc: "2.0",
-        id: request.id ?? null,
-        error: {
-          code: -32603,
-          message: `Upstream returned non-JSON response (HTTP ${res.status}): ${text.slice(0, 200)}`,
+        response: {
+          jsonrpc: "2.0",
+          id: request.id ?? null,
+          error: {
+            code: -32603,
+            message: `Upstream HTTP error: ${err instanceof Error ? err.message : String(err)}`,
+          },
         },
+        httpStatus: 502,
+        transportError: true,
       };
     }
   }
@@ -83,22 +169,26 @@ class StdioUpstreamTransport implements UpstreamTransport {
     });
   }
 
-  async send(request: JsonRpcRequest): Promise<JsonRpcResponse> {
+  async send(request: JsonRpcRequest): Promise<{ response: JsonRpcResponse; httpStatus: number; transportError: boolean }> {
     const key = String(request.id ?? "");
-    return new Promise<JsonRpcResponse>((resolve) => {
+    return new Promise((resolve) => {
       const timer = setTimeout(() => {
         this.pending.delete(key);
         resolve({
-          jsonrpc: "2.0",
-          id: request.id ?? null,
-          error: { code: -32603, message: "Upstream stdio MCP process timed out" },
+          response: {
+            jsonrpc: "2.0",
+            id: request.id ?? null,
+            error: { code: -32603, message: "Upstream stdio MCP process timed out" },
+          },
+          httpStatus: 504,
+          transportError: true,
         });
       }, 15_000);
       timer.unref?.();
 
       this.pending.set(key, (res) => {
         clearTimeout(timer);
-        resolve(res);
+        resolve({ response: res, httpStatus: res.error ? 500 : 200, transportError: false });
       });
       this.child.stdin.write(`${JSON.stringify(request)}\n`);
     });
@@ -118,41 +208,79 @@ export class McpGuardProxy {
   public readonly policy: PolicyEngine;
   public readonly events: EventBus;
   public readonly approvals: ApprovalQueue;
+  public readonly profile: PolicyProfile;
+  public readonly offline: boolean;
   private readonly upstream: UpstreamTransport;
   private readonly studioUrl?: string;
   private readonly approvalTimeoutMs: number;
   private readonly shadowRecorder?: ShadowRecorder;
+  private readonly identitySecret: string;
+  private readonly requireSignedIdentity: boolean;
   private httpServer?: Server;
   public port = 0;
 
   constructor(private readonly options: McpGuardProxyOptions) {
+    this.profile = resolvePolicyProfile(options.profile);
+    this.offline = Boolean(options.offline || process.env.TWINBOX_OFFLINE === "1" || process.env.TWINBOX_OFFLINE === "true");
+    this.identitySecret = (options.identitySecret ?? process.env.TWINBOX_IDENTITY_SECRET ?? "").trim();
+    this.requireSignedIdentity = Boolean(options.requireSignedIdentity || this.identitySecret.length > 0);
+    const upstreamAuth = options.upstreamAuthHeader ?? process.env.TWINBOX_UPSTREAM_AUTH_HEADER;
+
+    // Validate upstream egress allowlist upfront before opening store or binding ports
+    validateUpstreamHost(options.upstream, options.allowedUpstreamHosts);
+
     this.store = new SqliteStore(options.dataDir ?? ".twinbox", options.sandboxId ?? "default");
     this.events = new EventBus();
     this.approvals = new ApprovalQueue(this.events);
-    this.studioUrl = options.studioUrl;
+    this.studioUrl = this.offline ? undefined : options.studioUrl;
     this.approvalTimeoutMs = options.approvalTimeoutMs ?? 15_000;
     if (options.recordShadowPath) {
-      this.shadowRecorder = new ShadowRecorder(options.recordShadowPath);
+      this.shadowRecorder = new ShadowRecorder(options.recordShadowPath, {
+        allowFields: options.shadowAllowFields,
+        omitResponses: options.shadowOmitResponses,
+        retentionDays: options.shadowRetentionDays,
+      });
     }
 
-    if (options.policyYaml) {
-      this.policy = new PolicyEngine(options.policyYaml);
-    } else if (options.policyPath) {
-      const content = fs.readFileSync(options.policyPath, "utf-8");
-      this.policy = new PolicyEngine(content);
-    } else {
-      const persisted = this.store.loadPolicyYaml();
-      this.policy = new PolicyEngine(persisted ?? undefined);
+    const engineOpts = { profile: this.profile, budgetStore: this.store };
+    try {
+      if (options.policyYaml !== undefined) {
+        this.policy = new PolicyEngine(options.policyYaml, engineOpts);
+      } else if (options.policyPath) {
+        if (!fs.existsSync(options.policyPath)) {
+          throw new Error(`Policy file not found: ${options.policyPath}`);
+        }
+        const content = fs.readFileSync(options.policyPath, "utf-8");
+        this.policy = new PolicyEngine(content, engineOpts);
+      } else {
+        if (this.profile === "production") {
+          throw new Error(
+            "TwinBox guard in production profile requires an explicit --policy file or policyYaml (fail-closed)",
+          );
+        }
+        const persisted = this.store.loadPolicyYaml();
+        this.policy = new PolicyEngine(persisted ?? undefined, engineOpts);
+      }
+    } catch (err) {
+      this.store.close();
+      throw err;
     }
 
     if (/^https?:\/\//i.test(options.upstream)) {
-      this.upstream = new HttpUpstreamTransport(options.upstream);
+      this.upstream = new HttpUpstreamTransport(
+        options.upstream,
+        upstreamAuth,
+        options.allowedUpstreamHosts,
+      );
     } else {
       this.upstream = new StdioUpstreamTransport(options.upstream);
     }
   }
 
-  public async handleJsonRpc(rpc: JsonRpcRequest): Promise<JsonRpcResponse> {
+  public async handleJsonRpc(
+    rpc: JsonRpcRequest,
+    meta?: GuardRequestMeta,
+  ): Promise<JsonRpcResponse> {
     const id = rpc.id ?? null;
     if (!rpc || typeof rpc !== "object" || rpc.jsonrpc !== "2.0" || typeof rpc.method !== "string") {
       return {
@@ -162,8 +290,51 @@ export class McpGuardProxy {
       };
     }
 
+    // Authenticate agent identity BEFORE non-tools/call or tools/call when signed identity is required
+    let verifiedSwarm: SwarmContext = meta?.swarm ?? {};
+    if (this.requireSignedIdentity) {
+      const idRes = verifyAgentIdentityToken(meta?.identityToken, this.identitySecret);
+      if (!idRes.valid || !idRes.claims) {
+        const errObj = {
+          code: -32001,
+          message: `Guardrail identity authentication failed: ${idRes.reason ?? "invalid identity token"}`,
+          data: {
+            ruleId: "identity_auth_failed",
+            severity: "critical",
+            decision: "deny",
+          },
+        };
+        const toolName =
+          rpc.method === "tools/call" && typeof rpc.params?.name === "string"
+            ? rpc.params.name
+            : rpc.method;
+        this.recordGuardTrace(
+          toolName,
+          (rpc.params?.arguments as Record<string, unknown>) ?? {},
+          errObj,
+          401,
+          performance.now(),
+          "deny",
+          "identity_auth_failed",
+          errObj.message,
+          {},
+        );
+        return { jsonrpc: "2.0", id, error: errObj };
+      }
+      // Strictly replace any spoofable plaintext headers with cryptographically signed claims
+      verifiedSwarm = {
+        agentId: idRes.claims.agentId,
+        agentRole: idRes.claims.agentRole,
+        delegatorId: idRes.claims.delegatorId,
+        delegatorRole: idRes.claims.delegatorRole,
+        delegationDepth: idRes.claims.delegationDepth,
+        workflowId: idRes.claims.workflowId,
+      };
+    }
+
     if (rpc.method !== "tools/call") {
-      return await this.upstream.send(rpc);
+      const out = await this.upstream.send(rpc);
+      return out.response;
     }
 
     const start = performance.now();
@@ -173,6 +344,8 @@ export class McpGuardProxy {
       params.arguments && typeof params.arguments === "object"
         ? (params.arguments as Record<string, unknown>)
         : {};
+    const requestId =
+      (meta?.idempotencyKey ?? "").trim() || `grd_${crypto.randomBytes(8).toString("hex")}`;
 
     const evalRes = this.policy.evaluate({
       tool: toolName,
@@ -181,6 +354,13 @@ export class McpGuardProxy {
       twin: "guard",
       args,
       payload: args,
+      requestId,
+      agentId: verifiedSwarm.agentId,
+      agentRole: verifiedSwarm.agentRole,
+      delegatorId: verifiedSwarm.delegatorId,
+      delegatorRole: verifiedSwarm.delegatorRole,
+      delegationDepth: verifiedSwarm.delegationDepth,
+      workflowId: verifiedSwarm.workflowId,
     });
 
     if (evalRes.decision === "deny") {
@@ -191,9 +371,20 @@ export class McpGuardProxy {
           ruleId: evalRes.ruleId,
           severity: evalRes.severity,
           decision: "deny",
+          ...(evalRes.budget ? { budget: evalRes.budget } : {}),
         },
       };
-      this.recordGuardTrace(toolName, args, errObj, 403, start, "deny", evalRes.ruleId, evalRes.message);
+      this.recordGuardTrace(
+        toolName,
+        args,
+        errObj,
+        403,
+        start,
+        "deny",
+        evalRes.ruleId,
+        evalRes.message,
+        verifiedSwarm,
+      );
       return { jsonrpc: "2.0", id, error: errObj };
     }
 
@@ -223,14 +414,25 @@ export class McpGuardProxy {
           "require_approval",
           evalRes.ruleId,
           request.reason ?? evalRes.message,
+          verifiedSwarm,
         );
         return { jsonrpc: "2.0", id, error: errObj };
       }
     }
 
     // Forward allowed call upstream
-    const upstreamRes = await this.upstream.send(rpc);
-    const status = upstreamRes.error ? 500 : 200;
+    const upstreamOut = await this.upstream.send(rpc);
+    const upstreamRes = upstreamOut.response;
+    const failed = upstreamOut.transportError || upstreamOut.httpStatus >= 500 || Boolean(upstreamRes.error);
+    if (failed && this.policy.shouldReleaseBudgetOnUpstreamError(toolName)) {
+      this.policy.rollbackBudgetRequest(requestId);
+    }
+
+    const status = upstreamOut.transportError
+      ? upstreamOut.httpStatus
+      : upstreamRes.error
+        ? 500
+        : 200;
     this.recordGuardTrace(
       toolName,
       args,
@@ -240,6 +442,7 @@ export class McpGuardProxy {
       evalRes.decision,
       evalRes.ruleId,
       evalRes.message,
+      verifiedSwarm,
     );
     return upstreamRes;
   }
@@ -253,6 +456,7 @@ export class McpGuardProxy {
     decision: string,
     ruleId: string,
     message: string,
+    swarm: SwarmContext,
   ): void {
     const trace = this.store.insertTrace({
       run_id: "",
@@ -269,6 +473,11 @@ export class McpGuardProxy {
       policy_decision: decision,
       policy_rule_id: ruleId,
       policy_message: message,
+      agent_id: swarm.agentId || "default",
+      agent_role: swarm.agentRole || "",
+      delegator_id: swarm.delegatorId || "",
+      delegator_role: swarm.delegatorRole || "",
+      workflow_id: swarm.workflowId || "default",
     });
     if (this.shadowRecorder) {
       this.shadowRecorder.record({
@@ -282,8 +491,7 @@ export class McpGuardProxy {
     }
     this.events.emit("trace", trace, this.store.sandboxId);
 
-    if (this.studioUrl) {
-      // Best-effort non-blocking notification if Studio URL configured
+    if (this.studioUrl && !this.offline) {
       void fetch(`${this.studioUrl.replace(/\/+$/, "")}/api/v1/health`).catch(() => {});
     }
   }
@@ -298,6 +506,9 @@ export class McpGuardProxy {
         version: "0.1.0",
         edition: "ts-node",
         mode: "guard-proxy",
+        profile: this.profile,
+        offline: this.offline,
+        signedIdentityRequired: this.requireSignedIdentity,
         sandboxId: this.store.sandboxId,
       }),
     );
@@ -341,7 +552,20 @@ export class McpGuardProxy {
           400,
         );
       }
-      const res = await this.handleJsonRpc(rpc);
+      const depthRaw = c.req.header("x-twinbox-delegation-depth");
+      const meta: GuardRequestMeta = {
+        identityToken: c.req.header("x-twinbox-identity-token") || c.req.header("authorization"),
+        idempotencyKey: c.req.header("x-twinbox-idempotency-key"),
+        swarm: {
+          agentId: c.req.header("x-twinbox-agent-id") || undefined,
+          agentRole: c.req.header("x-twinbox-agent-role") || undefined,
+          delegatorId: c.req.header("x-twinbox-delegator-id") || undefined,
+          delegatorRole: c.req.header("x-twinbox-delegator-role") || undefined,
+          delegationDepth: depthRaw ? Number(depthRaw) : undefined,
+          workflowId: c.req.header("x-twinbox-workflow-id") || undefined,
+        },
+      };
+      const res = await this.handleJsonRpc(rpc, meta);
       return c.json(res, 200);
     });
 

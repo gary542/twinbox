@@ -248,12 +248,50 @@ export interface ChaosConfig {
 
 export type PolicyAction = "allow" | "deny" | "require_approval" | "warn";
 export type PolicySeverity = "info" | "warning" | "critical";
+export type PolicyProfile = "dev" | "production";
 
 export interface PolicyBudgetConfig {
   field?: string;
   max_total: number;
   window_seconds?: number;
   scope?: "global" | "workflow" | "agent";
+  /** When true, guard proxy rolls back reserved budget if the upstream MCP call fails (5xx / transport error). */
+  release_on_upstream_error?: boolean;
+}
+
+export interface BudgetCheckItem {
+  ruleId: string;
+  ledgerKey: string;
+  delta: number;
+  maxTotal: number;
+  windowSeconds: number;
+}
+
+export interface BudgetReserveResult {
+  allowed: boolean;
+  /** True if requestId was already recorded (idempotent retry — not double-charged). */
+  deduplicated: boolean;
+  exceeded?: {
+    ruleId: string;
+    ledgerKey: string;
+    used: number;
+    projected: number;
+    maxTotal: number;
+    remaining: number;
+    windowSeconds: number;
+  };
+}
+
+export interface DurableBudgetStore {
+  getBudgetUsage(ledgerKey: string, windowSeconds: number, nowMs: number): { used: number; callCount: number };
+  tryReserveBudgets(items: BudgetCheckItem[], nowMs: number, requestId?: string, dryRun?: boolean): BudgetReserveResult;
+  rollbackBudgetRequest(requestId: string): number;
+  resetBudgets(): void;
+}
+
+export interface PolicyEngineOptions {
+  profile?: PolicyProfile;
+  budgetStore?: DurableBudgetStore;
 }
 
 export interface PolicyBudgetStatus {
@@ -316,6 +354,8 @@ export interface PolicyEvalInput {
   payload?: unknown;
   dryRun?: boolean;
   nowMs?: number;
+  /** Optional idempotency / request key so retries are not double-charged against durable budgets. */
+  requestId?: string;
   agentId?: string;
   agentRole?: string;
   delegatorId?: string;

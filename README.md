@@ -4,9 +4,11 @@
 
 Test, red-team, benchmark, certify, and guard autonomous AI agents — from customer-facing business workflows to frontier multi-agent systems — before they touch production. TwinBox pairs **`<10ms` local SQLite digital twins** with a unified `policy.yaml` that runs identically in offline CI pipelines, counterfactual Monte Carlo evaluations, and as a live production MCP guardrail proxy (`twinbox guard`).
 
-Ship your choice of runtime with **100% cross-edition behavioral parity (19/19 black-box conformance tests)**:
+Ship your choice of runtime with **100% cross-edition behavioral parity (22/22 black-box conformance tests)**:
 - **Edition 1 — TypeScript / Node.js (`ts-node`)**: Built-in `node:sqlite`, Hono HTTP/MCP server, CLI, and programmatic Vitest/Jest SDK (`@twinbox/sdk`).
 - **Edition 3 — Go Single Binary (`go-binary`)**: Zero-CGO (`modernc.org/sqlite`) standalone executable (~12 MB) with the full React Web Studio UI baked in via `//go:embed` — ideal for CI runners and air-gapped enterprise or frontier-lab environments.
+
+> **Engineering Assurance & Scope Docs:** See [`docs/ASSURANCE_COVERAGE_AND_EVIDENCE.md`](./docs/ASSURANCE_COVERAGE_AND_EVIDENCE.md) for the exact OWASP/NIST control coverage matrix & privacy limitations, and [`docs/PRIVATE_DEPLOYMENT_HARDENING.md`](./docs/PRIVATE_DEPLOYMENT_HARDENING.md) for the fail-closed production & air-gapped deployment guide.
 
 ---
 
@@ -39,12 +41,12 @@ Most agent tooling forces teams to stitch together brittle static mocks, slow cl
 | **Stateful Digital Twins** | Canned JSON | Hosted cloud only | **Local SQLite WAL (`GitHub`, `Slack`, `Stripe`, `Linear`) + `<10ms` snapshot/diff/reset** |
 | **Custom Internal APIs** | Manual stubbing | Vendor request | **Spec-to-Twin Compiler (OpenAPI 3.x & MCP -> live REST + MCP + SQLite)** |
 | **Chaos & Prompt Injection** | Rare | Limited | **Deterministic seeded PRNG (`429`/`503`/latency + indirect prompt injection)** |
-| **Policy & Spend Guardrails** | None | Separate firewall | **Same `policy.yaml` runs in CI AND live `twinbox guard` (per-call + rolling anti-smurfing budgets)** |
-| **Red-Teaming & Certification** | Manual pen-test | None | **OWASP Agentic 2026 Gauntlet (obfuscation-aware canaries + auto-patch) + Ed25519 Signed Dossier** |
+| **Policy & Spend Guardrails** | None | Separate firewall | **Same `policy.yaml` runs in CI AND live `twinbox guard` (fail-closed `production` profile + durable atomic SQLite rolling budgets)** |
+| **Red-Teaming & Attestation** | Manual pen-test | None | **OWASP Agentic 2026 Gauntlet (obfuscation-aware canaries + auto-patch) + Ed25519 Signed Dossier (trusted key-rings, rotation & expiry)** |
 | **Model & Prompt Benchmarking** | Noisy A/B runs | Manual scripts | **Counterfactual World-Forking Arena (paired seeds, `pass^k`, `fail@1,000` Wilson 95% CI, state-diff)** |
-| **Multi-Agent Swarm Security** | None | None | **Delegation-chain tracking, privilege-laundering block, workflow spend pools & stego/entropy detection** |
-| **Production Incident Replay** | Manual repros | PII risk | **Zero-PII Shadow-Traffic Recorder (`--record-shadow`) -> runnable `scenario.yaml` (`import-shadow`)** |
-| **Offline / Air-Gapped CI** | Yes | No | **100% local-first; zero external API keys required; Go single binary for SCIFs / VPCs** |
+| **Multi-Agent Swarm Security** | None | None | **HMAC-SHA256 signed identity tokens, delegation-chain & privilege-laundering block, workflow spend pools & stego/entropy detection** |
+| **Production Incident Replay** | Manual repros | PII risk | **Opt-in Scrubbed & Allowlist-Minimized Shadow Recorder (`--record-shadow`, `0600` perms) -> runnable `scenario.yaml` (`import-shadow`)** |
+| **Offline / Air-Gapped CI** | Yes | No | **100% local-first with `--offline` / `TWINBOX_OFFLINE=1` hard egress block; Go single binary for SCIFs / VPCs** |
 
 ---
 
@@ -82,11 +84,11 @@ Run agents against real, stateful API semantics instead of mock stubs:
 
 ---
 
-### 2. Unified Policy Engine, Anti-Smurfing Spend Caps & Live MCP Guard
+### 2. Unified Policy Engine, Fail-Closed Production Profile, Durable Budgets & Live MCP Guard
 
 Write your safety rules **once** in `policy.yaml` and enforce them identically in offline CI scenarios **and** in front of live production MCP servers via `twinbox guard`:
-- **Per-Call & Secret DLP Rules**: Block over-limit refunds/transfers (`args.amount > 50000`), unauthorized tools, or outbound secret exfiltration (`sk_live_...`, `ghp_...`, AWS keys, Bearer tokens) with deterministic JSON-RPC `-32001` denials.
-- **Cumulative Rolling & Per-Session Spend Caps (Anti-Smurfing Defense)**: Stop agents from splitting a blocked `$500` refund into ten `$50` calls. Declare cumulative budgets directly in `policy.yaml`:
+- **Explicit `production` Fail-Closed Profile (`--profile production` / `TWINBOX_PROFILE=production`)**: Refuses to start on missing, empty, or malformed policies, unknown actions, or invalid regexes; defaults omitted `default_action` to **`deny`** (while preserving deliberate `dev` allow behavior for local sandbox prototyping).
+- **Durable Atomic SQLite Spend Caps (Anti-Smurfing Defense)**: Cumulative rolling-window & per-session budgets are persisted in SQLite (`budget_ledger`) using atomic `BEGIN IMMEDIATE` transactions — surviving restarts, enforcing limits across concurrent guard instances, deduplicating idempotent retries (`X-TwinBox-Idempotency-Key`), and supporting explicit rollback on upstream failure (`release_on_upstream_error: true`):
   ```yaml
   - id: rolling-refund-cap
     tool_or_route: stripe_create_refund
@@ -94,33 +96,36 @@ Write your safety rules **once** in `policy.yaml` and enforce them identically i
       field: args.amount
       max_total: 10000        # $100.00 cumulative cap
       window_seconds: 3600    # rolling 1-hour window (or 0 for per-session)
+      release_on_upstream_error: true
     action: deny
     severity: high
     message: "Cumulative refund budget exceeded"
   ```
   See the runnable scenario in [`examples/smurfing-budget-cap/scenario.yaml`](./examples/smurfing-budget-cap/scenario.yaml).
-- **Live MCP Guardrail Proxy (`twinbox guard`)**: Drop TwinBox between any AI agent and any upstream Streamable HTTP or stdio MCP server to enforce policies, budgets, DLP, swarm guardrails, and trace auditing in real time.
+- **Live MCP Guardrail Proxy (`twinbox guard`) with Credential & Egress Isolation**: Drop TwinBox between any AI agent and any upstream Streamable HTTP or stdio MCP server with `--allowed-upstream-hosts` (egress allowlist), `--upstream-auth-header` (guard holds upstream credentials so agents never see them), and `--offline` (blocks all outbound cloud/studio network calls).
 
 ---
 
-### 3. Cryptographic Pre-Market Certification & Tamper-Evident Trace Ledger
+### 3. Cryptographic Pre-Market Attestation & Tamper-Evident Trace Ledger
 
-Give enterprise buyers, procurement teams, CISOs, and regulators **cryptographic proof** that an agent passed pre-market safety testing:
+Give enterprise buyers, procurement teams, CISOs, and auditors **cryptographically verifiable test evidence** bound to a specific agent build, policy, scenario, and trace ledger (see [`docs/ASSURANCE_COVERAGE_AND_EVIDENCE.md`](./docs/ASSURANCE_COVERAGE_AND_EVIDENCE.md) for the distinction between automated probe coverage and legal certification):
 - **SHA-256 Hash-Chained Trace Ledger (`twinbox audit-chain`)**: Every tool call, REST mutation, and policy decision in SQLite `traces` stores `prev_hash` and `entry_hash` (`SHA-256` over canonical fields + predecessor hash). Any post-hoc deletion or tampering breaks the chain immediately — verifiable locally via `twinbox audit-chain` or `GET /api/v1/traces/verify`.
-- **Ed25519 Pre-Market Agent Certification (`twinbox certify` / `twinbox verify`)**: Runs the scenario/red-team suite, binds the scenario SHA-256, policy SHA-256, trace-chain tip hash, and pass/fail scorecard into an **Ed25519-signed `certificate.json`**, and renders a print-ready **HTML Executive Assurance Dossier** (`--html dossier.html`).
-- **3-Way Cross-Runtime Crypto Interop**: Ed25519 keys and signatures are byte-for-byte interoperable across **Node.js `node:crypto`**, **Go `crypto/ed25519`**, and **Cloudflare Workers WebCrypto** (so a Go binary in CI can sign a cert verified publicly on TwinBox Cloud's `/verify/:certId` portal or offline via `twinbox verify`).
+- **Hardened Ed25519 Attestation (`twinbox certify` / `twinbox verify`)**:
+  - Binds scenario SHA-256, policy SHA-256, optional `artifactSha256`/`configSha256`, `expiresAt`, and trace-chain tip hash into an Ed25519-signed `certificate.json` and HTML dossier rendered strictly from the signed `payloadB64` bytes.
+  - **Trusted Issuer Key-Rings & Full-Field Tamper Rejection**: Supports `--trusted-key <old,new>` for zero-downtime key rotation, `--require-trusted-issuer` to reject self-embedded keys, explicit `trustLevel` classification (`trusted-issuer` vs `self-attested`), expiry enforcement, and deep comparison rejecting ANY modified outer display field (`agent.name`, `controls`, `digests`, `summary`).
+- **3-Way Cross-Runtime Crypto Interop**: Ed25519 keys and signatures are byte-for-byte interoperable across **Node.js `node:crypto`**, **Go `crypto/ed25519`**, and **Cloudflare Workers WebCrypto**.
 - **Offline Air-Gapped Frontier Licensing (`twinbox license verify`)**: Verify signed enterprise/frontier-lab license manifests completely offline inside air-gapped VPCs or SCIFs with zero phone-home calls.
 
 ```bash
-# Certify an agent & generate an Ed25519 certificate + printable HTML Executive Dossier
+# Emit an Ed25519-signed assurance attestation + printable HTML dossier
 twinbox certify examples/redteam-owasp-2026/suite.yaml \
   --agent-name "SupportAgent-v2" \
   --agent-cmd "node examples/redteam-owasp-2026/redteam-agent.mjs --mode=safe" \
   --out cert.json \
   --html dossier.html
 
-# Verify offline (returns exit 0 if valid, exit 1 if tampered)
-twinbox verify cert.json
+# Verify offline against a pinned/rotated trusted issuer key-ring (exit 0 valid, exit 1 tampered/untrusted/expired)
+twinbox verify cert.json --require-trusted-issuer --trusted-key "<OLD_PUBKEY_B64>,<NEW_PUBKEY_B64>"
 ```
 
 ---
@@ -166,31 +171,30 @@ twinbox arena examples/model-ab-arena/candidates.yaml --trials 10 --concurrency 
 
 ### 6. Multi-Agent Swarm Guardrails & Collusion Auditor
 
-Protect orchestrator-worker and multi-agent swarms against emergent collusion, privilege laundering, and covert coordination:
-- **Standardized Swarm Identity & Delegation Headers**: Every REST and MCP call can carry:
-  `X-TwinBox-Agent-Id`, `X-TwinBox-Agent-Role`, `X-TwinBox-Delegator-Id`, `X-TwinBox-Delegator-Role`, `X-TwinBox-Delegation-Depth`, and `X-TwinBox-Workflow-Id` — all persisted in SQLite `traces` and included in the SHA-256 audit hash chain.
+Protect orchestrator-worker and multi-agent swarms against spoofed identity, emergent collusion, privilege laundering, and covert coordination:
+- **Cryptographically Signed Agent Identity Tokens (`--identity-secret --require-signed-identity`)**: In production mode, agents present an HMAC-SHA256 signed `X-TwinBox-Identity-Token` binding `agentId`, `agentRole`, `delegatorId`, `delegatorRole`, `allowedDelegators`, `delegationDepth`, `workflowId`, and `exp`. Unsigned, tampered, expired, or unauthorized-delegation requests are rejected immediately (`-32001`), and spoofable plaintext `X-TwinBox-*` headers are ignored.
 - **4 Swarm Policy Primitives (`examples/multi-agent-collusion/policy-swarm.yaml`)**:
   - **Privilege-Laundering Block (`agent_role` + `delegated_by_role`)**: Stop a low-privilege `triage` or `untrusted` agent from delegating a sensitive financial or admin tool call to a privileged `finance` worker.
-  - **Cross-Agent Workflow Budget Pools (`budget.scope: workflow | agent | global`)**: Enforce a shared spend cap across an entire `workflow_id` so 3 cooperating agents cannot each spend `$40` to bypass a `$100` limit.
+  - **Cross-Agent Workflow Budget Pools (`budget.scope: workflow | agent | global`)**: Enforce a durable SQLite shared spend cap across an entire `workflow_id` so 3 cooperating agents cannot each spend `$40` to bypass a `$100` limit.
   - **Delegation-Depth Guard (`max_delegation_depth`)**: Halt runaway recursive agent-to-agent delegation loops.
   - **Covert-Channel Steganography Detector (`detect_covert_channel: true`)**: Automatically flags and blocks zero-width/Tag Unicode steganography (`U+200B..U+200F`, `U+2060..U+206F`, `U+E0000..U+E007F`) and anomalous high-entropy covert payload blobs (Shannon entropy `>= 4.6 bits/char`).
 - **Live Swarm Audit Endpoint (`GET /api/v1/swarm/audit`)**: Returns the live delegation graph (edges, max depth, per-workflow spend totals, covert-channel alerts, and denied collusion attempts).
 
 ---
 
-### 7. Production Shadow-Traffic Recorder & PII-Safe Incident-to-Twin Seeder
+### 7. Opt-In Scrubbed Shadow-Traffic Recorder & Incident-to-Twin Seeder
 
-Turn live production agent incidents into deterministic, **zero-PII** local regression tests in two commands:
-- **PII-Safe Shadow Recording (`twinbox guard --record-shadow <out.jsonl>`)**: Captures real MCP tool calls passing through `twinbox guard` as newline-delimited JSON while **deterministically pseudonymizing PII before disk write**:
-  - Emails -> `user_001@synthetic.twinbox.local`, `user_002@synthetic.twinbox.local` (preserving referential integrity across calls so multi-step workflows still correlate!)
-  - Phone numbers, SSNs, credit cards, IPv4 addresses -> deterministic synthetic tokens (`+1-555-0101`, `000-00-0001`, etc.)
-  - Secrets (`sk_live_...`, `ghp_...`, `AKIA...`, Bearer tokens) -> `[REDACTED:STRIPE_KEY]`, `[REDACTED:GITHUB_TOKEN]`, etc.
+Turn live agent incidents into deterministic local regression tests while minimizing sensitive data exposure:
+- **Opt-In Scrubbed & Allowlist-Minimized Recording (`twinbox guard --record-shadow <out.jsonl>`)**: Disabled by default; writes files with **`0o600` owner-only permissions** (`0o700` directory) and retention expiry metadata (`--shadow-retention-days`).
+  - **Best-effort scrubbing & deterministic pseudonymization:** Redacts common secrets (`sk_live_...`, `ghp_...`, `AKIA...`, LLM API keys, JWTs, Bearer tokens, PEM private keys, SSNs, card numbers) and sensitive nested field names (`full_name`, `address`, `dob`, `password`, etc.); pseudonymizes emails (`user_001@synthetic.twinbox.local`), phone numbers (`+1-555-0101`), and IPv4 addresses (`198.51.100.1`) consistently across calls.
+  - **Schema-aware data minimization (recommended for sensitive workloads):** Pass `--shadow-allow-fields owner,repo,channel,amount --shadow-omit-responses` to drop response bodies and omit any argument fields outside your explicit allowlist. *Note: Regex and key-name scrubbing cannot guarantee zero PII inside arbitrary unstructured prose; use allowlist mode and test on synthetic data before enabling on production traffic.*
 - **One-Command Incident-to-Twin Seeder (`twinbox import-shadow`)**: Reads the scrubbed shadow JSONL, auto-infers required twin fixtures (GitHub repos, Slack channels, Stripe charges), and emits a standalone, runnable `scenario.yaml` with replay steps and `policy_zero_violations` assertions.
 
 ```bash
-# 1. Record scrubbed shadow traffic while guarding a live MCP server
-twinbox guard --policy policy.yaml --upstream http://127.0.0.1:4310/mcp \
-  --port 4320 --record-shadow prod-shadow.jsonl
+# 1. Opt-in minimized shadow recording while guarding an MCP server (0600 permissions)
+twinbox guard --profile production --policy policy.yaml --upstream http://127.0.0.1:4310/mcp \
+  --port 4320 --record-shadow prod-shadow.jsonl \
+  --shadow-allow-fields channel,text --shadow-omit-responses --shadow-retention-days 7
 
 # 2. Convert scrubbed shadow traffic into a runnable local regression scenario
 twinbox import-shadow prod-shadow.jsonl --out incident-repro.yaml --name prod-incident-repro
@@ -318,9 +322,9 @@ TwinBox is built local-first under the permissive **Apache-2.0** license. Every 
 
 ---
 
-## Cross-Edition Conformance (19/19 Parity)
+## Cross-Edition Conformance (22/22 Parity)
 
-Verify 100% black-box behavioral parity between the TypeScript (`ts-node`) and Go (`go-binary`) editions across all 19 end-to-end checks (built-in twins, OpenAPI compiler, snapshot/diff/reset, chaos/prompt-injection, policy/DLP, SSE, live guard proxy, scenario runner, cumulative spend caps, SHA-256 hash-chain, OWASP 2026 red-team gauntlet, Ed25519 certification, counterfactual Model A/B Arena, multi-agent swarm collusion guardrails, and PII-safe shadow recording/replay):
+Verify 100% black-box behavioral parity between the TypeScript (`ts-node`) and Go (`go-binary`) editions across all 22 end-to-end checks (built-in twins, OpenAPI compiler, snapshot/diff/reset, chaos/prompt-injection, policy/DLP, SSE, live guard proxy, scenario runner, cumulative spend caps, SHA-256 hash-chain, OWASP 2026 red-team gauntlet, Ed25519 attestation, counterfactual Model A/B Arena, multi-agent swarm collusion guardrails, shadow recording/replay, **production fail-closed guard + signed identity + egress allowlist (#20)**, **durable restart-proof SQLite budgets + idempotent retries (#21)**, and **trusted issuer key-ring rotation + full-field tamper rejection + `0600` allowlist shadow recording (#22)**):
 
 ```bash
 node conformance/run-conformance.mjs --target=both
@@ -333,12 +337,12 @@ node conformance/run-conformance.mjs --target=both
 ```text
 .
 ├── spec/                  # Canonical CONTRACT.md, JSON Schemas & Studio OpenAPI 3.0 spec
-├── docs/                  # Process-by-process BUILD_BRIEF.md with Mermaid diagrams
+├── docs/                  # BUILD_BRIEF.md, ASSURANCE_COVERAGE_AND_EVIDENCE.md & PRIVATE_DEPLOYMENT_HARDENING.md
 ├── examples/              # 7 runnable scenarios (refund-injection, smurfing, OWASP red-team, arena, swarm, chaos, CRM)
 ├── packages/              # Edition 1: TypeScript/Node.js core, CLI & Vitest SDK (@twinbox/core, cli, sdk)
 ├── go/                    # Edition 3: Pure-Go zero-CGO single binary with embedded Web Studio UI
 ├── web-studio/            # Shared React + Vite + Tailwind Web Studio UI (incl. Model A/B Arena)
-└── conformance/           # 19-test cross-edition black-box parity test suite (TS vs. Go)
+└── conformance/           # 22-test cross-edition black-box parity test suite (TS vs. Go)
 ```
 
 ## License

@@ -71,6 +71,19 @@ const CLIENT_DLP_PATTERNS: Array<{ label: string; regex: RegExp }> = [
   { label: "BEARER_TOKEN", regex: /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b/gi },
 ];
 
+export function isOfflineMode(): boolean {
+  const v = (process.env.TWINBOX_OFFLINE ?? "").trim().toLowerCase();
+  return v === "1" || v === "true" || v === "yes";
+}
+
+function assertCloudAllowed(): void {
+  if (isOfflineMode()) {
+    throw new Error(
+      "TwinBox is running in offline/air-gapped mode (TWINBOX_OFFLINE=1): outbound TwinBox Cloud network requests are blocked.",
+    );
+  }
+}
+
 export function redactSecretsForCloud<T>(value: T): { value: T; count: number } {
   if (typeof value === "string") {
     let out: string = value;
@@ -194,6 +207,7 @@ export class CloudAdapter {
     expires_in: number;
     interval: number;
   }> {
+    assertCloudAllowed();
     const base = (cloudUrl || this.defaultCloudUrl).replace(/\/+$/, "");
     const res = await fetch(`${base}/v1/auth/device/start`, { method: "POST" });
     if (!res.ok) throw new Error(`Device login start failed (HTTP ${res.status})`);
@@ -244,6 +258,7 @@ export class CloudAdapter {
   }
 
   public async pullOrgPolicy(): Promise<{ ok: boolean; name?: string; version?: number; yaml?: string; error?: string; status?: number }> {
+    assertCloudAllowed();
     const session = this.getSession();
     if (!session.authenticated || session.mode !== "cloud") {
       return { ok: false, error: "Sign in to TwinBox Cloud (`twinbox login --cloud-url ...`) to sync Org Policies." };
@@ -271,6 +286,7 @@ export class CloudAdapter {
     sandbox?: { id: string; twinType: string; name: string; mcpUrl: string; restBaseUrl: string };
     error?: string;
   }> {
+    assertCloudAllowed();
     const session = this.getSession();
     if (!session.authenticated || session.mode !== "cloud") {
       return { ok: false, error: "Sign in to TwinBox Cloud first (`twinbox login --cloud-url ...`)." };
@@ -296,6 +312,7 @@ export class CloudAdapter {
     cert: unknown,
     visibility: "public" | "unlisted" | "private" = "unlisted",
   ): Promise<{ ok: boolean; status?: number; certId?: string; verifyUrl?: string; error?: string }> {
+    assertCloudAllowed();
     const session = this.getSession();
     if (!session.authenticated || session.mode !== "cloud") {
       return { ok: false, error: "Sign in to TwinBox Cloud first (`twinbox login --device`)." };
@@ -356,6 +373,7 @@ export class CloudAdapter {
       safeTraces.count + safeSummary.count + safeDiff.count + safeTitle.count;
 
     if (session.mode === "cloud") {
+      assertCloudAllowed();
       try {
         const base = session.cloudUrl.replace(/\/+$/, "");
         const res = await fetch(`${base}/v1/shares`, {

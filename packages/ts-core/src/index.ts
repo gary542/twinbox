@@ -8,7 +8,18 @@ export {
   matchesTargetList,
   injectPromptIntoValue,
 } from "./chaos/chaos-engine.js";
-export { PolicyEngine, evaluateSafeExpression } from "./policy/policy-engine.js";
+export {
+  PolicyEngine,
+  evaluateSafeExpression,
+  resolvePolicyProfile,
+  detectCovertChannel,
+} from "./policy/policy-engine.js";
+export {
+  signAgentIdentityToken,
+  verifyAgentIdentityToken,
+  type AgentIdentityClaims,
+  type VerifyIdentityResult,
+} from "./policy/identity.js";
 export { ApprovalQueue } from "./approvals/approval-queue.js";
 export {
   CloudAdapter,

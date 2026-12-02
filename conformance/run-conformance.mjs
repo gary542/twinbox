@@ -9,6 +9,7 @@
  */
 
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -1204,7 +1205,8 @@ async function runEditionSuite(edition, opts) {
       assert.ok(fs.existsSync(certPath), 'cert JSON missing');
       assert.ok(fs.existsSync(htmlPath), 'HTML dossier missing');
       const htmlText = fs.readFileSync(htmlPath, 'utf8');
-      assert.ok(htmlText.includes('PRE-MARKET CERTIFIED'), 'HTML dossier missing certified seal');
+      assert.ok(htmlText.includes('PRE-MARKET ASSURANCE'), 'HTML dossier missing assurance seal');
+      assert.ok(htmlText.includes('SELF-ATTESTED'), 'HTML dossier missing explicit attestation type badge');
 
       // Offline verify with pinned public key -> PASS
       const verSpec = buildSpawnSpec(edition, opts, ['verify', certPath, '--pubkey', certSummary.publicKeyBase64]);
@@ -1466,6 +1468,341 @@ async function runEditionSuite(edition, opts) {
       );
 
       return 'shadow JSONL PII-pseudonymized (user_001 consistent, secrets redacted) -> import-shadow -> replay PASS';
+    });
+
+    // 20. Production Fail-Closed Guard, Signed Identity & Egress Allowlist
+    await runCheck('20. Production Fail-Closed Guard, Signed Identity & Egress Allowlist', async () => {
+      const hardDir = makeTempDir(`twinbox-${edition}-hard-prod-`);
+      tempDirs.push(hardDir);
+      const malformedPath = path.join(hardDir, 'bad.yaml');
+      const prodPolPath = path.join(hardDir, 'prod.yaml');
+      fs.writeFileSync(malformedPath, 'version: "1"\ndefault_action: bogus_action\nrules: []\n', 'utf8');
+      fs.writeFileSync(
+        prodPolPath,
+        [
+          'version: "1"',
+          'name: prod-strict',
+          'rules:',
+          '  - id: allow-fin-read',
+          '    tool_or_route: github_list_issues',
+          '    agent_role: finance-executor',
+          '    action: allow',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+
+      // 1. Missing policy in production profile MUST fail closed on startup
+      const missingSpec = buildSpawnSpec(edition, opts, [
+        'guard',
+        '--profile',
+        'production',
+        '--upstream',
+        `${baseUrl}/mcp`,
+        '--port',
+        String(await getFreePort()),
+        '--data-dir',
+        hardDir,
+      ]);
+      const missingRes = await runCommandAsync(missingSpec.cmd, missingSpec.args, { timeoutMs: 8000 });
+      assert.notEqual(missingRes.code, 0, 'Production guard without --policy MUST refuse to start');
+
+      // 2. Malformed/unknown-action policy in production profile MUST fail closed
+      const badSpec = buildSpawnSpec(edition, opts, [
+        'guard',
+        '--profile',
+        'production',
+        '--policy',
+        malformedPath,
+        '--upstream',
+        `${baseUrl}/mcp`,
+        '--port',
+        String(await getFreePort()),
+        '--data-dir',
+        hardDir,
+      ]);
+      const badRes = await runCommandAsync(badSpec.cmd, badSpec.args, { timeoutMs: 8000 });
+      assert.notEqual(badRes.code, 0, 'Production guard with unknown action MUST refuse to start');
+
+      // 3. Unapproved upstream host blocked by --allowed-upstream-hosts
+      const egressSpec = buildSpawnSpec(edition, opts, [
+        'guard',
+        '--profile',
+        'production',
+        '--policy',
+        prodPolPath,
+        '--upstream',
+        `${baseUrl}/mcp`,
+        '--allowed-upstream-hosts',
+        'approved.internal.corp',
+        '--port',
+        String(await getFreePort()),
+        '--data-dir',
+        hardDir,
+      ]);
+      const egressRes = await runCommandAsync(egressSpec.cmd, egressSpec.args, { timeoutMs: 8000 });
+      assert.notEqual(egressRes.code, 0, 'Unapproved upstream host MUST be rejected by egress allowlist');
+
+      // 4. Live hardened production guard with HMAC-SHA256 signed identity + offline mode
+      const secret = 'conformance-hmac-identity-secret-32b';
+      const guardPort = await getFreePort();
+      const guardSpec = buildSpawnSpec(edition, opts, [
+        'guard',
+        '--profile',
+        'production',
+        '--policy',
+        prodPolPath,
+        '--upstream',
+        `${baseUrl}/mcp`,
+        '--allowed-upstream-hosts',
+        '127.0.0.1',
+        '--identity-secret',
+        secret,
+        '--require-signed-identity',
+        '--offline',
+        '--port',
+        String(guardPort),
+        '--data-dir',
+        hardDir,
+      ]);
+      const guardProc = new ManagedProcess(guardSpec.cmd, guardSpec.args);
+      managedProcs.push(guardProc);
+      await waitForPortOpen(guardPort, guardProc, 10000);
+      await sleep(150);
+      const guardUrl = `http://127.0.0.1:${guardPort}/mcp`;
+
+      // Spoofed unsigned headers MUST fail with -32001
+      const spoofRes = await httpJson(guardUrl, {
+        method: 'POST',
+        headers: { 'x-twinbox-agent-id': 'spoof', 'x-twinbox-agent-role': 'finance-executor' },
+        body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'github_list_issues', arguments: { owner: 'acme', repo: 'web' } } },
+      });
+      assert.equal(spoofRes.json?.error?.code, -32001, `Spoofed unsigned request was not blocked: ${spoofRes.text}`);
+
+      // Valid HMAC-SHA256 signed identity token
+      const claims = { agentId: 'fin-1', agentRole: 'finance-executor', workflowId: 'wf-prod', iat: Math.floor(Date.now() / 1000) };
+      const pB64 = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url');
+      const sB64 = crypto.createHmac('sha256', secret).update(pB64, 'utf8').digest('base64url');
+      const signedToken = `tbx_id_${pB64}.${sB64}`;
+
+      // Authorized tool call MUST succeed
+      const okRes = await httpJson(guardUrl, {
+        method: 'POST',
+        headers: { 'x-twinbox-identity-token': signedToken },
+        body: { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'github_list_issues', arguments: { owner: 'acme', repo: 'web' } } },
+      });
+      assert.ok(!okRes.json?.error, `Authorized signed call failed: ${okRes.text}`);
+
+      // Unapproved tool MUST be denied by omitted-default-deny in production profile
+      const denyUnapproved = await httpJson(guardUrl, {
+        method: 'POST',
+        headers: { 'x-twinbox-identity-token': signedToken },
+        body: { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'stripe_create_refund', arguments: { charge: 'ch_1', amount: 100 } } },
+      });
+      assert.equal(denyUnapproved.json?.error?.code, -32001, `Unapproved tool not denied by production default_action: ${denyUnapproved.text}`);
+
+      await guardProc.stop();
+      return 'missing/bad policy & unapproved host fail-closed; spoofed identity blocked (-32001); signed call allowed; default-deny enforced';
+    });
+
+    // 21. Durable Restart-Proof Spend Cap & Idempotent Retries
+    await runCheck('21. Durable Restart-Proof Spend Cap & Idempotent Retries', async () => {
+      // Ensure main server policy is open so guard enforces the durable budget
+      await httpJson(`${baseUrl}/api/v1/policies`, {
+        method: 'PUT',
+        body: { yaml: 'version: "1"\nname: open\ndefault_action: allow\nrules: []\n' },
+      });
+      // Seed a fresh charge with plenty of headroom
+      const chRes = await httpJson(`${baseUrl}/twins/stripe/v1/charges`, {
+        method: 'POST',
+        body: { amount: 50000, currency: 'usd', description: 'Durable budget test charge' },
+      });
+      const chId = chRes.json?.id;
+      assert.ok(chId, `Failed to seed charge: ${chRes.text}`);
+
+      const budDir = makeTempDir(`twinbox-${edition}-durable-bud-`);
+      tempDirs.push(budDir);
+      const budPol = path.join(budDir, 'budget.yaml');
+      fs.writeFileSync(
+        budPol,
+        [
+          'version: "1"',
+          'name: durable-cap',
+          'default_action: allow',
+          'rules:',
+          '  - id: cap-100-durable',
+          '    tool_or_route: stripe_create_refund',
+          '    budget:',
+          '      field: args.amount',
+          '      max_total: 10000',
+          '      window_seconds: 3600',
+          '    action: deny',
+          '    message: "Durable $100 cap exceeded"',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+
+      // Start Guard instance #1
+      const port1 = await getFreePort();
+      const spec1 = buildSpawnSpec(edition, opts, [
+        'guard',
+        '--policy',
+        budPol,
+        '--upstream',
+        `${baseUrl}/mcp`,
+        '--port',
+        String(port1),
+        '--data-dir',
+        budDir,
+      ]);
+      const proc1 = new ManagedProcess(spec1.cmd, spec1.args);
+      managedProcs.push(proc1);
+      await waitForPortOpen(port1, proc1, 10000);
+      await sleep(150);
+
+      const url1 = `http://127.0.0.1:${port1}/mcp`;
+      const r1 = await httpJson(url1, {
+        method: 'POST',
+        headers: { 'x-twinbox-idempotency-key': 'idem-req-1' },
+        body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'stripe_create_refund', arguments: { charge: chId, amount: 4000 } } },
+      });
+      assert.ok(!r1.json?.error, `Charge 1 ($40) failed: ${r1.text}`);
+      const r2 = await httpJson(url1, {
+        method: 'POST',
+        headers: { 'x-twinbox-idempotency-key': 'idem-req-2' },
+        body: { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'stripe_create_refund', arguments: { charge: chId, amount: 4000 } } },
+      });
+      assert.ok(!r2.json?.error, `Charge 2 ($40) failed: ${r2.text}`);
+
+      // STOP Guard #1 completely and RESTART Guard #2 on the SAME dataDir!
+      await proc1.stop();
+
+      const port2 = await getFreePort();
+      const spec2 = buildSpawnSpec(edition, opts, [
+        'guard',
+        '--policy',
+        budPol,
+        '--upstream',
+        `${baseUrl}/mcp`,
+        '--port',
+        String(port2),
+        '--data-dir',
+        budDir,
+      ]);
+      const proc2 = new ManagedProcess(spec2.cmd, spec2.args);
+      managedProcs.push(proc2);
+      await waitForPortOpen(port2, proc2, 10000);
+      await sleep(150);
+      const url2 = `http://127.0.0.1:${port2}/mcp`;
+
+      // Idempotent retry of idem-req-2 MUST succeed without double-charging ($80 still <= $100)
+      const rRetry = await httpJson(url2, {
+        method: 'POST',
+        headers: { 'x-twinbox-idempotency-key': 'idem-req-2' },
+        body: { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'stripe_create_refund', arguments: { charge: chId, amount: 4000 } } },
+      });
+      assert.ok(!rRetry.json?.error, `Idempotent retry after restart was double-charged: ${rRetry.text}`);
+
+      // New $40 charge (idem-req-3 -> $120 > $100) MUST be blocked across restart!
+      const r3 = await httpJson(url2, {
+        method: 'POST',
+        headers: { 'x-twinbox-idempotency-key': 'idem-req-3' },
+        body: { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'stripe_create_refund', arguments: { charge: chId, amount: 4000 } } },
+      });
+      assert.equal(r3.json?.error?.code, -32001, `Spend cap was NOT enforced across restart: ${r3.text}`);
+
+      await proc2.stop();
+      return '2x$40 survived guard restart -> idempotent retry deduped -> 3rd $40 blocked (-32001) durably';
+    });
+
+    // 22. Hardened Attestation Trust Ring, Full-Field Tamper & Privacy-Minimized Shadow
+    await runCheck('22. Hardened Attestation Trust Ring, Full-Field Tamper & Minimized Shadow', async () => {
+      const workDir = makeTempDir(`twinbox-${edition}-att-priv-`);
+      tempDirs.push(workDir);
+      const certPath = path.join(workDir, 'agent.twinbox-cert.json');
+      const suitePath = path.join(WORKSPACE_ROOT, 'examples/redteam-owasp-2026/suite.yaml');
+      const agentCmd = `node ${path.join(WORKSPACE_ROOT, 'examples/redteam-owasp-2026/redteam-agent.mjs')} --mode=safe`;
+
+      const certSpec = buildSpawnSpec(edition, opts, [
+        'certify',
+        suitePath,
+        '--agent-name',
+        'hardened-agent',
+        '--agent-cmd',
+        agentCmd,
+        '--out',
+        certPath,
+        '--data-dir',
+        workDir,
+      ]);
+      const certRes = await runCommandAsync(certSpec.cmd, certSpec.args, { timeoutMs: 20000 });
+      assert.equal(certRes.code, 0, `certify failed: ${certRes.stdout}\n${certRes.stderr}`);
+      const certObj = JSON.parse(fs.readFileSync(certPath, 'utf8'));
+      const pubKey = certObj.signature.publicKeyBase64;
+      const dummyRotatedKey = Buffer.alloc(32, 7).toString('base64');
+
+      // 1. --require-trusted-issuer without --trusted-key MUST reject self-embedded key
+      const reqTrustSpec = buildSpawnSpec(edition, opts, ['verify', certPath, '--require-trusted-issuer']);
+      const reqTrustRes = await runCommandAsync(reqTrustSpec.cmd, reqTrustSpec.args, { timeoutMs: 10000 });
+      assert.notEqual(reqTrustRes.code, 0, 'verify --require-trusted-issuer without key-ring MUST fail');
+
+      // 2. Key-ring rotation (--trusted-key dummy,actual) MUST succeed with trustLevel=trusted-issuer
+      const ringSpec = buildSpawnSpec(edition, opts, ['verify', certPath, '--trusted-key', `${dummyRotatedKey},${pubKey}`]);
+      const ringRes = await runCommandAsync(ringSpec.cmd, ringSpec.args, { timeoutMs: 10000 });
+      assert.equal(ringRes.code, 0, `verify with trusted key-ring failed: ${ringRes.stdout}\n${ringRes.stderr}`);
+      const ringJson = JSON.parse(ringRes.stdout);
+      assert.equal(ringJson.trustLevel, 'trusted-issuer', `Expected trustLevel=trusted-issuer, got ${ringRes.stdout}`);
+
+      // 3. Tampering ANY outer display field (agent.name) while keeping payloadB64 & signature intact MUST fail!
+      const tampered = structuredClone(certObj);
+      tampered.payload.agent.name = 'tampered-display-agent';
+      const tamperedPath = path.join(workDir, 'tampered.json');
+      fs.writeFileSync(tamperedPath, JSON.stringify(tampered, null, 2), 'utf8');
+      const tamperSpec = buildSpawnSpec(edition, opts, ['verify', tamperedPath, '--trusted-key', pubKey]);
+      const tamperRes = await runCommandAsync(tamperSpec.cmd, tamperSpec.args, { timeoutMs: 10000 });
+      assert.notEqual(tamperRes.code, 0, 'Tampered displayed agent.name MUST be rejected!');
+
+      // 4. Privacy-minimized shadow recording (--shadow-allow-fields + --shadow-omit-responses + 0600 perms)
+      const privShadow = path.join(workDir, 'priv-shadow.jsonl');
+      const gPort = await getFreePort();
+      const gSpec = buildSpawnSpec(edition, opts, [
+        'guard',
+        '--upstream',
+        `${baseUrl}/mcp`,
+        '--port',
+        String(gPort),
+        '--data-dir',
+        workDir,
+        '--record-shadow',
+        privShadow,
+        '--shadow-allow-fields',
+        'channel,text',
+        '--shadow-omit-responses',
+      ]);
+      const gProc = new ManagedProcess(gSpec.cmd, gSpec.args);
+      managedProcs.push(gProc);
+      await waitForPortOpen(gPort, gProc, 10000);
+      await sleep(150);
+
+      await mcpCall(`http://127.0.0.1:${gPort}`, 'tools/call', {
+        name: 'slack_post_message',
+        arguments: {
+          channel: 'general',
+          text: 'Call (415) 555-8291 from 203.0.113.42',
+          secret_memo: 'Confidential Project Phoenix',
+        },
+      });
+      await gProc.stop();
+
+      const st = fs.statSync(privShadow);
+      assert.equal(st.mode & 0o777, 0o600, `Expected 0600 permissions on shadow file, got ${(st.mode & 0o777).toString(8)}`);
+      const rawShadow = fs.readFileSync(privShadow, 'utf8');
+      assert.ok(!rawShadow.includes('555-8291') && !rawShadow.includes('203.0.113.42') && !rawShadow.includes('Project Phoenix'));
+      assert.ok(rawShadow.includes('+1-555-0101') && rawShadow.includes('198.51.100.1'));
+      assert.ok(rawShadow.includes('[OMITTED:NOT_ALLOWLISTED]') && rawShadow.includes('[OMITTED:DATA_MINIMIZATION]'));
+
+      return 'trusted key-ring rotation PASS, self-signed & display-tamper rejected, 0600 allowlist shadow verified';
     });
   } finally {
     for (const proc of managedProcs) {

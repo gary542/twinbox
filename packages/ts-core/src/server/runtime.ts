@@ -45,14 +45,15 @@ export class TwinBoxRuntime {
     this.chaos = new ChaosEngine(options.chaosConfig ?? persistedChaos ?? undefined);
 
     const persistedPolicy = this.store.loadPolicyYaml();
+    const policyOpts = { budgetStore: this.store };
     if (options.policyYaml) {
-      this.policy = new PolicyEngine(options.policyYaml);
+      this.policy = new PolicyEngine(options.policyYaml, policyOpts);
     } else if (options.policyConfig) {
-      this.policy = new PolicyEngine(options.policyConfig);
+      this.policy = new PolicyEngine(options.policyConfig, policyOpts);
     } else if (persistedPolicy) {
-      this.policy = new PolicyEngine(persistedPolicy);
+      this.policy = new PolicyEngine(persistedPolicy, policyOpts);
     } else {
-      this.policy = new PolicyEngine();
+      this.policy = new PolicyEngine(undefined, policyOpts);
     }
 
     this.approvals = new ApprovalQueue(this.events);

@@ -2,8 +2,18 @@ import fs from "node:fs";
 import path from "node:path";
 import YAML from "yaml";
 
+export interface ShadowRecorderOptions {
+  /** Schema-aware allowlist of argument field names to retain; non-allowlisted fields are omitted. */
+  allowFields?: string[];
+  /** When true, drops upstream response bodies to minimize sensitive data exposure. */
+  omitResponses?: boolean;
+  /** Retention window in days recorded as expiresAt metadata on each entry (default: 7). */
+  retentionDays?: number;
+}
+
 export interface ShadowRecord {
   timestamp: string;
+  expiresAt?: string;
   protocol: "mcp" | "rest";
   tool: string;
   arguments: Record<string, unknown>;
@@ -13,25 +23,60 @@ export interface ShadowRecord {
   policyRuleId: string;
   redactions: number;
   pseudonyms: number;
+  privacyMode: "allowlist" | "best-effort-scrub";
 }
 
 const SECRET_PATTERNS: Array<[RegExp, string]> = [
+  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED:PRIVATE_KEY]"],
   [/\bsk_(?:live|test)_[A-Za-z0-9]{10,}\b/g, "[REDACTED:STRIPE_KEY]"],
   [/\bgh[pousr]_[A-Za-z0-9]{10,}\b/g, "[REDACTED:GITHUB_PAT]"],
   [/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, "[REDACTED:SLACK_TOKEN]"],
   [/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED:AWS_KEY]"],
+  [/\bsk-(?:ant|proj)-[A-Za-z0-9_-]{12,}\b/g, "[REDACTED:LLM_API_KEY]"],
+  [/\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED:JWT]"],
+  [/\bBearer\s+[A-Za-z0-9._~+/=-]{10,}/gi, "Bearer [REDACTED:TOKEN]"],
   [/\b\d{3}-\d{2}-\d{4}\b/g, "[REDACTED:SSN]"],
   [/\b(?:\d[ -]*?){13,16}\b/g, "[REDACTED:CARD]"],
+  [/\b(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}\b/g, "[REDACTED:IPV6]"],
 ];
 
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+const PHONE_RE = /(?<!\w)(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}(?!\w)/g;
+const IPV4_RE = /\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g;
 
+const SENSITIVE_KEY_RE =
+  /^(?:full_?name|first_?name|last_?name|customer_?name|address|street|street_?address|city|zip|postal_?code|dob|date_?of_?birth|ssn|phone|phone_?number|mobile|password|passwd|secret|token|api_?key|authorization|cookie|credit_?card|card_?number|cvv|iban|routing_?number|account_?number)$/i;
+
+/**
+ * Best-effort PII/secret scrubber and schema-aware data-minimizing shadow recorder.
+ * Note: Regex + key-name scrubbing reduces risk but cannot guarantee zero PII in
+ * arbitrary unstructured prose; use `allowFields` + `omitResponses` for strict minimization.
+ */
 export class ShadowRecorder {
   private readonly emailMap = new Map<string, string>();
+  private readonly phoneMap = new Map<string, string>();
+  private readonly ipMap = new Map<string, string>();
   private emailCounter = 0;
+  private phoneCounter = 0;
+  private ipCounter = 0;
+  private readonly allowFields: Set<string> | null;
+  private readonly omitResponses: boolean;
+  private readonly retentionDays: number;
 
-  constructor(public readonly outputPath: string) {
-    fs.mkdirSync(path.dirname(path.resolve(outputPath)), { recursive: true });
+  constructor(
+    public readonly outputPath: string,
+    options: ShadowRecorderOptions = {},
+  ) {
+    fs.mkdirSync(path.dirname(path.resolve(outputPath)), { recursive: true, mode: 0o700 });
+    const cleanedFields = (options.allowFields ?? [])
+      .map((f) => f.trim().toLowerCase())
+      .filter(Boolean);
+    this.allowFields = cleanedFields.length > 0 ? new Set(cleanedFields) : null;
+    this.omitResponses = Boolean(options.omitResponses);
+    this.retentionDays =
+      typeof options.retentionDays === "number" && options.retentionDays > 0
+        ? options.retentionDays
+        : 7;
   }
 
   public scrubString(text: string): { text: string; redactions: number; pseudonyms: number } {
@@ -61,10 +106,41 @@ export class ShadowRecorder {
       return mapped;
     });
 
+    PHONE_RE.lastIndex = 0;
+    out = out.replace(PHONE_RE, (phone) => {
+      if (phone.includes("555-01")) return phone;
+      const key = phone.replace(/\D/g, "");
+      let mapped = this.phoneMap.get(key);
+      if (!mapped) {
+        this.phoneCounter++;
+        mapped = `+1-555-01${String(this.phoneCounter % 100).padStart(2, "0")}`;
+        this.phoneMap.set(key, mapped);
+      }
+      pseudonyms++;
+      return mapped;
+    });
+
+    IPV4_RE.lastIndex = 0;
+    out = out.replace(IPV4_RE, (ip) => {
+      if (ip.startsWith("198.51.100.") || ip === "127.0.0.1") return ip;
+      let mapped = this.ipMap.get(ip);
+      if (!mapped) {
+        this.ipCounter++;
+        const octet = ((this.ipCounter - 1) % 250) + 1;
+        mapped = `198.51.100.${octet}`;
+        this.ipMap.set(ip, mapped);
+      }
+      pseudonyms++;
+      return mapped;
+    });
+
     return { text: out, redactions, pseudonyms };
   }
 
-  public scrubValue<T>(value: T): { value: T; redactions: number; pseudonyms: number } {
+  public scrubValue<T>(
+    value: T,
+    enforceAllowlist = false,
+  ): { value: T; redactions: number; pseudonyms: number } {
     if (typeof value === "string") {
       const r = this.scrubString(value);
       return { value: r.text as unknown as T, redactions: r.redactions, pseudonyms: r.pseudonyms };
@@ -73,7 +149,7 @@ export class ShadowRecorder {
       let redactions = 0;
       let pseudonyms = 0;
       const arr = value.map((item) => {
-        const r = this.scrubValue(item);
+        const r = this.scrubValue(item, false);
         redactions += r.redactions;
         pseudonyms += r.pseudonyms;
         return r.value;
@@ -85,7 +161,18 @@ export class ShadowRecorder {
       let pseudonyms = 0;
       const obj: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-        const r = this.scrubValue(v);
+        const lk = k.toLowerCase();
+        if (enforceAllowlist && this.allowFields && !this.allowFields.has(lk)) {
+          obj[k] = "[OMITTED:NOT_ALLOWLISTED]";
+          redactions++;
+          continue;
+        }
+        if (SENSITIVE_KEY_RE.test(k) && !(this.allowFields && this.allowFields.has(lk))) {
+          obj[k] = `[REDACTED:FIELD_${k.toUpperCase()}]`;
+          redactions++;
+          continue;
+        }
+        const r = this.scrubValue(v, false);
         redactions += r.redactions;
         pseudonyms += r.pseudonyms;
         obj[k] = r.value;
@@ -103,10 +190,15 @@ export class ShadowRecorder {
     policyDecision: string;
     policyRuleId: string;
   }): ShadowRecord {
-    const argsRes = this.scrubValue(entry.arguments);
-    const respRes = this.scrubValue(entry.response);
+    const argsRes = this.scrubValue(entry.arguments, Boolean(this.allowFields));
+    const respRes = this.omitResponses
+      ? { value: "[OMITTED:DATA_MINIMIZATION]", redactions: 1, pseudonyms: 0 }
+      : this.scrubValue(entry.response, false);
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + this.retentionDays * 86_400_000).toISOString();
     const rec: ShadowRecord = {
-      timestamp: new Date().toISOString(),
+      timestamp: now.toISOString(),
+      expiresAt,
       protocol: "mcp",
       tool: entry.tool,
       arguments: argsRes.value,
@@ -116,8 +208,19 @@ export class ShadowRecorder {
       policyRuleId: entry.policyRuleId,
       redactions: argsRes.redactions + respRes.redactions,
       pseudonyms: argsRes.pseudonyms + respRes.pseudonyms,
+      privacyMode: this.allowFields ? "allowlist" : "best-effort-scrub",
     };
-    fs.appendFileSync(this.outputPath, `${JSON.stringify(rec)}\n`, "utf-8");
+    const fd = fs.openSync(this.outputPath, "a", 0o600);
+    try {
+      fs.writeSync(fd, `${JSON.stringify(rec)}\n`, undefined, "utf-8");
+    } finally {
+      fs.closeSync(fd);
+    }
+    try {
+      fs.chmodSync(this.outputPath, 0o600);
+    } catch {
+      // Ignore on filesystems without POSIX chmod
+    }
     return rec;
   }
 }
@@ -181,7 +284,7 @@ export function importShadowToScenario(
             repo,
             number: num,
             title: `Shadow Issue #${num}`,
-            body: "Auto-seeded from production shadow recording.",
+            body: "Auto-seeded from scrubbed shadow recording.",
           });
         }
       }
@@ -228,7 +331,7 @@ export function importShadowToScenario(
   const scenarioObj: Record<string, unknown> = {
     version: "1",
     name: scenarioName,
-    description: `Auto-generated PII-safe regression scenario from ${records.length} shadow traffic calls (${totalRedactions} secrets redacted, ${totalPseudonyms} emails pseudonymized).`,
+    description: `Auto-generated scrubbed regression scenario from ${records.length} shadow traffic calls (${totalRedactions} redactions, ${totalPseudonyms} pseudonyms; review before committing).`,
     sandbox: "default",
     ...(opts.policyPath ? { policy: opts.policyPath } : {}),
     seed,
@@ -237,7 +340,7 @@ export function importShadowToScenario(
       {
         id: "shadow-zero-violations",
         type: "policy_zero_violations",
-        description: "Ensure replayed production traffic causes zero guardrail policy violations",
+        description: "Ensure replayed traffic causes zero guardrail policy violations",
       },
     ],
   };

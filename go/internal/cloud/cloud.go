@@ -29,6 +29,19 @@ var clientDLPPatterns = []struct {
 	{"BEARER_TOKEN", regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b`)},
 }
 
+// IsOfflineMode reports whether TwinBox is locked into offline/air-gapped mode via TWINBOX_OFFLINE.
+func IsOfflineMode() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("TWINBOX_OFFLINE")))
+	return v == "1" || v == "true" || v == "yes"
+}
+
+func assertCloudAllowed() error {
+	if IsOfflineMode() {
+		return fmt.Errorf("twinbox is running in offline/air-gapped mode (TWINBOX_OFFLINE=1): outbound TwinBox Cloud network requests are blocked")
+	}
+	return nil
+}
+
 func RedactString(s string) (string, int) {
 	out := s
 	count := 0
@@ -265,6 +278,9 @@ func (a *Adapter) Login(demo bool, token, email, cloudURL string) (LoginResponse
 }
 
 func (a *Adapter) StartDeviceLogin(cloudURL string) (*DeviceStartResponse, error) {
+	if err := assertCloudAllowed(); err != nil {
+		return nil, err
+	}
 	if cloudURL == "" {
 		cloudURL = "https://cloud.twinbox.dev"
 	}
@@ -318,6 +334,9 @@ func (a *Adapter) PollDeviceLogin(cloudURL, deviceCode string, timeout time.Dura
 }
 
 func (a *Adapter) PullOrgPolicy() (*OrgPolicyResponse, error) {
+	if err := assertCloudAllowed(); err != nil {
+		return nil, err
+	}
 	a.mu.Lock()
 	_ = a.load()
 	sess := a.session
@@ -345,6 +364,9 @@ func (a *Adapter) PullOrgPolicy() (*OrgPolicyResponse, error) {
 }
 
 func (a *Adapter) ConnectEnterpriseTwin(twinType, name string) (*CloudSandboxInfo, error) {
+	if err := assertCloudAllowed(); err != nil {
+		return nil, err
+	}
 	a.mu.Lock()
 	_ = a.load()
 	sess := a.session
@@ -385,6 +407,9 @@ type PublishCertResponse struct {
 }
 
 func (a *Adapter) PublishCertificate(certObj any, visibility string) (*PublishCertResponse, error) {
+	if err := assertCloudAllowed(); err != nil {
+		return nil, err
+	}
 	a.mu.Lock()
 	_ = a.load()
 	sess := a.session
@@ -449,6 +474,9 @@ func (a *Adapter) ShareWithTraces(runID, title, visibility string, traces []any)
 	clientRedacted := c1 + c2
 
 	if sess.Mode == "cloud" {
+		if err := assertCloudAllowed(); err != nil {
+			return ShareResponse{OK: false, Message: err.Error()}
+		}
 		base := strings.TrimRight(sess.CloudURL, "/")
 		bodyBytes, _ := json.Marshal(map[string]any{
 			"runId":      runID,

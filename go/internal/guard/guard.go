@@ -9,8 +9,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,16 +25,37 @@ import (
 )
 
 type Options struct {
-	PolicyPath       string
-	PolicyEngine     *policy.Engine
-	Upstream         string // HTTP URL (http://...) or shell command for stdio upstream
-	Port             int
-	Stdio            bool
-	DataDir          string
-	SandboxID        string
-	StudioURL        string
-	ApprovalTimeout  time.Duration
-	RecordShadowPath string
+	PolicyPath            string
+	PolicyEngine          *policy.Engine
+	Profile               string // "dev" | "production"
+	Upstream              string // HTTP URL (http://...) or shell command for stdio upstream
+	Port                  int
+	Stdio                 bool
+	DataDir               string
+	SandboxID             string
+	StudioURL             string
+	ApprovalTimeout       time.Duration
+	RecordShadowPath      string
+	ShadowAllowFields     []string
+	ShadowOmitResponses   bool
+	ShadowRetentionDays   int
+	IdentitySecret        string
+	RequireSignedIdentity bool
+	AllowedUpstreamHosts  []string
+	UpstreamAuthHeader    string
+	Offline               bool
+}
+
+// RequestMeta carries per-request authentication, idempotency, and swarm headers.
+type RequestMeta struct {
+	IdentityToken   string
+	IdempotencyKey  string
+	AgentID         string
+	AgentRole       string
+	DelegatorID     string
+	DelegatorRole   string
+	DelegationDepth int
+	WorkflowID      string
 }
 
 type ApprovalRequest struct {
@@ -48,11 +71,17 @@ type ApprovalRequest struct {
 }
 
 type Proxy struct {
-	opts      Options
-	policyEng *policy.Engine
-	store     *storage.Store
-	shadowRec *shadow.Recorder
-	client    *http.Client
+	opts                  Options
+	profile               string
+	offline               bool
+	identitySecret        string
+	requireSignedIdentity bool
+	upstreamAuthName      string
+	upstreamAuthValue     string
+	policyEng             *policy.Engine
+	store                 *storage.Store
+	shadowRec             *shadow.Recorder
+	client                *http.Client
 
 	mu        sync.Mutex
 	approvals map[string]*ApprovalRequest
@@ -63,6 +92,39 @@ type Proxy struct {
 	upCmd    *exec.Cmd
 	upStdin  io.WriteCloser
 	upStdout *bufio.Reader
+}
+
+func validateUpstreamHost(upstream string, allowlist []string) error {
+	if len(allowlist) == 0 {
+		return nil
+	}
+	up := strings.TrimSpace(upstream)
+	if !strings.HasPrefix(up, "http://") && !strings.HasPrefix(up, "https://") {
+		return nil
+	}
+	parsed, err := url.Parse(up)
+	if err != nil {
+		return fmt.Errorf("invalid upstream URL %q: %w", upstream, err)
+	}
+	host := strings.ToLower(parsed.Hostname())
+	for _, h := range allowlist {
+		if strings.ToLower(strings.TrimSpace(h)) == host {
+			return nil
+		}
+	}
+	return fmt.Errorf("upstream host %q is not in allowedUpstreamHosts [%s] (egress blocked)", host, strings.Join(allowlist, ", "))
+}
+
+func parseAuthHeader(raw string) (string, string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", ""
+	}
+	idx := strings.IndexByte(trimmed, ':')
+	if idx <= 0 {
+		return "", ""
+	}
+	return strings.TrimSpace(trimmed[:idx]), strings.TrimSpace(trimmed[idx+1:])
 }
 
 func NewProxy(opts Options) (*Proxy, error) {
@@ -79,17 +141,21 @@ func NewProxy(opts Options) (*Proxy, error) {
 		opts.SandboxID = "default"
 	}
 
-	eng := opts.PolicyEngine
-	if eng == nil {
-		if opts.PolicyPath != "" {
-			doc, err := policy.LoadFile(opts.PolicyPath)
-			if err != nil {
-				return nil, fmt.Errorf("load guard policy: %w", err)
-			}
-			eng = policy.NewEngine(doc)
-		} else {
-			eng = policy.NewEngine(nil)
-		}
+	prof := policy.ResolveProfile(opts.Profile)
+	offline := opts.Offline || os.Getenv("TWINBOX_OFFLINE") == "1" || strings.EqualFold(os.Getenv("TWINBOX_OFFLINE"), "true")
+	idSecret := strings.TrimSpace(opts.IdentitySecret)
+	if idSecret == "" {
+		idSecret = strings.TrimSpace(os.Getenv("TWINBOX_IDENTITY_SECRET"))
+	}
+	requireSigned := opts.RequireSignedIdentity || idSecret != ""
+	upAuthRaw := opts.UpstreamAuthHeader
+	if upAuthRaw == "" {
+		upAuthRaw = os.Getenv("TWINBOX_UPSTREAM_AUTH_HEADER")
+	}
+	upAuthName, upAuthVal := parseAuthHeader(upAuthRaw)
+
+	if err := validateUpstreamHost(opts.Upstream, opts.AllowedUpstreamHosts); err != nil {
+		return nil, err
 	}
 
 	st, err := storage.Open(opts.DataDir, opts.SandboxID)
@@ -97,9 +163,43 @@ func NewProxy(opts Options) (*Proxy, error) {
 		return nil, fmt.Errorf("open guard store: %w", err)
 	}
 
+	eng := opts.PolicyEngine
+	if eng == nil {
+		if opts.PolicyPath != "" {
+			doc, err := policy.LoadFileWithProfile(opts.PolicyPath, prof)
+			if err != nil {
+				_ = st.Close()
+				return nil, fmt.Errorf("load guard policy: %w", err)
+			}
+			eng, err = policy.NewEngineWithOptions(doc, policy.EngineOptions{
+				Profile:     prof,
+				BudgetStore: st,
+			})
+			if err != nil {
+				_ = st.Close()
+				return nil, fmt.Errorf("init guard policy: %w", err)
+			}
+		} else {
+			if prof == policy.ProfileProduction {
+				_ = st.Close()
+				return nil, fmt.Errorf("twinbox guard in production profile requires an explicit --policy file (fail-closed)")
+			}
+			eng, _ = policy.NewEngineWithOptions(nil, policy.EngineOptions{
+				Profile:     prof,
+				BudgetStore: st,
+			})
+		}
+	} else {
+		eng.SetBudgetStore(st)
+	}
+
 	var shadowRec *shadow.Recorder
 	if strings.TrimSpace(opts.RecordShadowPath) != "" {
-		shadowRec, err = shadow.NewRecorder(opts.RecordShadowPath)
+		shadowRec, err = shadow.NewRecorderWithOptions(opts.RecordShadowPath, shadow.RecorderOptions{
+			AllowFields:   opts.ShadowAllowFields,
+			OmitResponses: opts.ShadowOmitResponses,
+			RetentionDays: opts.ShadowRetentionDays,
+		})
 		if err != nil {
 			_ = st.Close()
 			return nil, fmt.Errorf("init shadow recorder: %w", err)
@@ -107,13 +207,19 @@ func NewProxy(opts Options) (*Proxy, error) {
 	}
 
 	return &Proxy{
-		opts:      opts,
-		policyEng: eng,
-		store:     st,
-		shadowRec: shadowRec,
-		client:    &http.Client{Timeout: 30 * time.Second},
-		approvals: make(map[string]*ApprovalRequest),
-		waiters:   make(map[string]chan string),
+		opts:                  opts,
+		profile:               prof,
+		offline:               offline,
+		identitySecret:        idSecret,
+		requireSignedIdentity: requireSigned,
+		upstreamAuthName:      upAuthName,
+		upstreamAuthValue:     upAuthVal,
+		policyEng:             eng,
+		store:                 st,
+		shadowRec:             shadowRec,
+		client:                &http.Client{Timeout: 30 * time.Second},
+		approvals:             make(map[string]*ApprovalRequest),
+		waiters:               make(map[string]chan string),
 	}, nil
 }
 
@@ -133,6 +239,10 @@ func (p *Proxy) Close() error {
 }
 
 func (p *Proxy) HandleJSONRPC(ctx context.Context, rawReq []byte) ([]byte, int) {
+	return p.HandleJSONRPCWithMeta(ctx, rawReq, RequestMeta{})
+}
+
+func (p *Proxy) HandleJSONRPCWithMeta(ctx context.Context, rawReq []byte, meta RequestMeta) ([]byte, int) {
 	start := time.Now()
 	var req map[string]any
 	if err := json.Unmarshal(rawReq, &req); err != nil {
@@ -146,6 +256,50 @@ func (p *Proxy) HandleJSONRPC(ctx context.Context, rawReq []byte) ([]byte, int) 
 		params = map[string]any{}
 	}
 
+	// Authenticate agent identity BEFORE forwarding or policy evaluation when signed identity is active
+	swarm := meta
+	if p.requireSignedIdentity {
+		idRes := policy.VerifyAgentIdentityToken(meta.IdentityToken, p.identitySecret)
+		if !idRes.Valid || idRes.Claims == nil {
+			errMsg := "Guardrail identity authentication failed: " + idRes.Reason
+			respBytes := rpcErrorBytes(id, -32001, errMsg, map[string]any{
+				"ruleId":   "identity_auth_failed",
+				"severity": "critical",
+				"decision": "deny",
+			})
+			op := method
+			if method == "tools/call" {
+				if tn, ok := params["name"].(string); ok && tn != "" {
+					op = tn
+				}
+			}
+			_, _ = p.store.RecordTrace(&storage.Trace{
+				Protocol:       "mcp",
+				Twin:           "guard",
+				Method:         method,
+				Operation:      op,
+				RequestJSON:    string(rawReq),
+				ResponseJSON:   string(respBytes),
+				StatusCode:     401,
+				LatencyMs:      time.Since(start).Milliseconds(),
+				PolicyDecision: "deny",
+				PolicyRuleID:   "identity_auth_failed",
+				PolicyMessage:  errMsg,
+			})
+			return respBytes, http.StatusOK
+		}
+		// Overwrite any spoofable plaintext headers with verified signed claims
+		swarm = RequestMeta{
+			IdempotencyKey:  meta.IdempotencyKey,
+			AgentID:         idRes.Claims.AgentID,
+			AgentRole:       idRes.Claims.AgentRole,
+			DelegatorID:     idRes.Claims.DelegatorID,
+			DelegatorRole:   idRes.Claims.DelegatorRole,
+			DelegationDepth: idRes.Claims.DelegationDepth,
+			WorkflowID:      idRes.Claims.WorkflowID,
+		}
+	}
+
 	if method == "tools/call" {
 		toolName, _ := params["name"].(string)
 		args, _ := params["arguments"].(map[string]any)
@@ -153,11 +307,23 @@ func (p *Proxy) HandleJSONRPC(ctx context.Context, rawReq []byte) ([]byte, int) 
 			args = map[string]any{}
 		}
 		argsJSON, _ := json.Marshal(args)
+		reqID := strings.TrimSpace(swarm.IdempotencyKey)
+		if reqID == "" {
+			reqID = "grd_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+		}
+
 		evalRes := p.policyEng.Evaluate(policy.EvalInput{
-			ToolOrRoute: toolName,
-			Tool:        toolName,
-			Args:        args,
-			Payload:     string(argsJSON),
+			ToolOrRoute:     toolName,
+			Tool:            toolName,
+			Args:            args,
+			Payload:         string(argsJSON),
+			RequestID:       reqID,
+			AgentID:         swarm.AgentID,
+			AgentRole:       swarm.AgentRole,
+			DelegatorID:     swarm.DelegatorID,
+			DelegatorRole:   swarm.DelegatorRole,
+			DelegationDepth: swarm.DelegationDepth,
+			WorkflowID:      swarm.WorkflowID,
 		})
 
 		if evalRes.Decision == "deny" {
@@ -165,11 +331,15 @@ func (p *Proxy) HandleJSONRPC(ctx context.Context, rawReq []byte) ([]byte, int) 
 			if errMsg == "" {
 				errMsg = fmt.Sprintf("Policy denied tool call %q (rule %s)", toolName, evalRes.RuleID)
 			}
-			respBytes := rpcErrorBytes(id, -32001, errMsg, map[string]any{
+			errData := map[string]any{
 				"ruleId":   evalRes.RuleID,
 				"severity": evalRes.Severity,
 				"decision": evalRes.Decision,
-			})
+			}
+			if evalRes.Budget != nil {
+				errData["budget"] = evalRes.Budget
+			}
+			respBytes := rpcErrorBytes(id, -32001, errMsg, errData)
 			_, _ = p.store.RecordTrace(&storage.Trace{
 				Protocol:       "mcp",
 				Twin:           "guard",
@@ -182,6 +352,11 @@ func (p *Proxy) HandleJSONRPC(ctx context.Context, rawReq []byte) ([]byte, int) 
 				PolicyDecision: "deny",
 				PolicyRuleID:   evalRes.RuleID,
 				PolicyMessage:  errMsg,
+				AgentID:        swarm.AgentID,
+				AgentRole:      swarm.AgentRole,
+				DelegatorID:    swarm.DelegatorID,
+				DelegatorRole:  swarm.DelegatorRole,
+				WorkflowID:     swarm.WorkflowID,
 			})
 			if p.shadowRec != nil {
 				var respObj any
@@ -218,6 +393,11 @@ func (p *Proxy) HandleJSONRPC(ctx context.Context, rawReq []byte) ([]byte, int) 
 					PolicyDecision: "require_approval",
 					PolicyRuleID:   evalRes.RuleID,
 					PolicyMessage:  errMsg,
+					AgentID:        swarm.AgentID,
+					AgentRole:      swarm.AgentRole,
+					DelegatorID:    swarm.DelegatorID,
+					DelegatorRole:  swarm.DelegatorRole,
+					WorkflowID:     swarm.WorkflowID,
 				})
 				return respBytes, http.StatusOK
 			}
@@ -225,10 +405,20 @@ func (p *Proxy) HandleJSONRPC(ctx context.Context, rawReq []byte) ([]byte, int) 
 
 		// Forward allowed call upstream
 		respBytes, status, err := p.forwardUpstream(ctx, rawReq)
+		failed := err != nil || status >= 500
 		if err != nil {
 			respBytes = rpcErrorBytes(id, -32603, "Upstream MCP error: "+err.Error(), nil)
 			status = http.StatusBadGateway
+		} else {
+			var parsedResp map[string]any
+			if json.Unmarshal(respBytes, &parsedResp) == nil && parsedResp["error"] != nil {
+				failed = true
+			}
 		}
+		if failed && p.policyEng.ShouldReleaseBudgetOnUpstreamError(toolName) {
+			_, _ = p.policyEng.RollbackBudgetRequest(reqID)
+		}
+
 		_, _ = p.store.RecordTrace(&storage.Trace{
 			Protocol:       "mcp",
 			Twin:           "guard",
@@ -241,6 +431,11 @@ func (p *Proxy) HandleJSONRPC(ctx context.Context, rawReq []byte) ([]byte, int) 
 			PolicyDecision: evalRes.Decision,
 			PolicyRuleID:   evalRes.RuleID,
 			PolicyMessage:  evalRes.Message,
+			AgentID:        swarm.AgentID,
+			AgentRole:      swarm.AgentRole,
+			DelegatorID:    swarm.DelegatorID,
+			DelegatorRole:  swarm.DelegatorRole,
+			WorkflowID:     swarm.WorkflowID,
 		})
 		if p.shadowRec != nil {
 			var respObj any
@@ -318,11 +513,17 @@ func (p *Proxy) ResolveApproval(id, decision, reason string) (*ApprovalRequest, 
 func (p *Proxy) forwardUpstream(ctx context.Context, rawReq []byte) ([]byte, int, error) {
 	up := strings.TrimSpace(p.opts.Upstream)
 	if strings.HasPrefix(up, "http://") || strings.HasPrefix(up, "https://") {
+		if err := validateUpstreamHost(up, p.opts.AllowedUpstreamHosts); err != nil {
+			return nil, 403, err
+		}
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, up, bytes.NewReader(rawReq))
 		if err != nil {
 			return nil, 502, err
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
+		if p.upstreamAuthName != "" {
+			httpReq.Header.Set(p.upstreamAuthName, p.upstreamAuthValue)
+		}
 		resp, err := p.client.Do(httpReq)
 		if err != nil {
 			return nil, 502, err
@@ -367,15 +568,20 @@ func (p *Proxy) forwardUpstream(ctx context.Context, rawReq []byte) ([]byte, int
 // Handler returns the HTTP handler for Streamable HTTP MCP Guardrail proxy mode.
 func (p *Proxy) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+	healthFn := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"ok":       true,
-			"mode":     "guard",
-			"runtime":  "go",
-			"upstream": p.opts.Upstream,
+			"ok":                     true,
+			"mode":                   "guard",
+			"runtime":                "go",
+			"profile":                p.profile,
+			"offline":                p.offline,
+			"signedIdentityRequired": p.requireSignedIdentity,
+			"upstream":               p.opts.Upstream,
 		})
-	})
+	}
+	mux.HandleFunc("/health", healthFn)
+	mux.HandleFunc("/api/v1/health", healthFn)
 	mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -386,7 +592,22 @@ func (p *Proxy) Handler() http.Handler {
 			http.Error(w, "read error", http.StatusBadRequest)
 			return
 		}
-		respBytes, status := p.HandleJSONRPC(r.Context(), raw)
+		depth, _ := strconv.Atoi(r.Header.Get("X-TwinBox-Delegation-Depth"))
+		idTok := r.Header.Get("X-TwinBox-Identity-Token")
+		if idTok == "" {
+			idTok = r.Header.Get("Authorization")
+		}
+		meta := RequestMeta{
+			IdentityToken:   idTok,
+			IdempotencyKey:  r.Header.Get("X-TwinBox-Idempotency-Key"),
+			AgentID:         r.Header.Get("X-TwinBox-Agent-Id"),
+			AgentRole:       r.Header.Get("X-TwinBox-Agent-Role"),
+			DelegatorID:     r.Header.Get("X-TwinBox-Delegator-Id"),
+			DelegatorRole:   r.Header.Get("X-TwinBox-Delegator-Role"),
+			DelegationDepth: depth,
+			WorkflowID:      r.Header.Get("X-TwinBox-Workflow-Id"),
+		}
+		respBytes, status := p.HandleJSONRPCWithMeta(r.Context(), raw, meta)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
 		_, _ = w.Write(respBytes)
@@ -435,7 +656,8 @@ func (p *Proxy) ServeHTTP(ctx context.Context) error {
 		<-ctx.Done()
 		_ = srv.Close()
 	}()
-	fmt.Fprintf(os.Stderr, "[twinbox guard] Listening on http://127.0.0.1:%d/mcp -> upstream %s\n", p.opts.Port, p.opts.Upstream)
+	fmt.Fprintf(os.Stderr, "[twinbox guard] Listening on http://127.0.0.1:%d/mcp (profile=%s, signedIdentity=%v, offline=%v) -> upstream %s\n",
+		p.opts.Port, p.profile, p.requireSignedIdentity, p.offline, p.opts.Upstream)
 	err = srv.Serve(ln)
 	if err == http.ErrServerClosed {
 		return nil

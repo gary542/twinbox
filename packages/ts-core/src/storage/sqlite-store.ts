@@ -4,9 +4,12 @@ import crypto from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import {
   DOMAIN_TABLES,
+  type BudgetCheckItem,
+  type BudgetReserveResult,
   type CompiledTwinManifest,
   type CustomRecordRow,
   type DomainTableName,
+  type DurableBudgetStore,
   type RunRow,
   type SnapshotInfo,
   type StateDiff,
@@ -177,6 +180,18 @@ CREATE TABLE IF NOT EXISTS runs (
   finished_at TEXT,
   summary_json TEXT NOT NULL DEFAULT '{}'
 );
+
+CREATE TABLE IF NOT EXISTS budget_ledger (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ledger_key TEXT NOT NULL,
+  request_id TEXT NOT NULL DEFAULT '',
+  amount REAL NOT NULL,
+  ts_ms INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'committed'
+);
+
+CREATE INDEX IF NOT EXISTS idx_budget_ledger_key_ts ON budget_ledger(ledger_key, ts_ms);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_budget_ledger_req ON budget_ledger(ledger_key, request_id) WHERE request_id != '';
 `;
 
 function sanitizeLabel(label: string): string {
@@ -206,7 +221,7 @@ function stableRowEqual(a: Record<string, unknown>, b: Record<string, unknown>):
   return true;
 }
 
-export class SqliteStore {
+export class SqliteStore implements DurableBudgetStore {
   public readonly dataDir: string;
   public readonly sandboxId: string;
   public readonly sandboxDir: string;
@@ -232,6 +247,7 @@ export class SqliteStore {
   private open(): void {
     this.db = new DatabaseSync(this.dbPath);
     this.db.exec("PRAGMA journal_mode = WAL;");
+    this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec("PRAGMA synchronous = NORMAL;");
     this.db.exec("PRAGMA foreign_keys = OFF;");
     this.db.exec(SCHEMA_SQL);
@@ -1054,5 +1070,119 @@ export class SqliteStore {
     } catch {
       return null;
     }
+  }
+
+  // --- Durable atomic SQLite spend-budget ledger ---
+
+  public getBudgetUsage(
+    ledgerKey: string,
+    windowSeconds: number,
+    nowMs: number,
+  ): { used: number; callCount: number } {
+    if (windowSeconds > 0) {
+      const cutoff = nowMs - windowSeconds * 1000;
+      const row = this.db
+        .prepare(
+          "SELECT COALESCE(SUM(amount), 0) AS used, COUNT(*) AS cnt FROM budget_ledger WHERE ledger_key = ? AND status IN ('reserved', 'committed') AND ts_ms >= ?",
+        )
+        .get(ledgerKey, cutoff) as { used: number; cnt: number } | undefined;
+      return { used: Number(row?.used ?? 0), callCount: Number(row?.cnt ?? 0) };
+    }
+    const row = this.db
+      .prepare(
+        "SELECT COALESCE(SUM(amount), 0) AS used, COUNT(*) AS cnt FROM budget_ledger WHERE ledger_key = ? AND status IN ('reserved', 'committed')",
+      )
+      .get(ledgerKey) as { used: number; cnt: number } | undefined;
+    return { used: Number(row?.used ?? 0), callCount: Number(row?.cnt ?? 0) };
+  }
+
+  public tryReserveBudgets(
+    items: BudgetCheckItem[],
+    nowMs: number,
+    requestId = "",
+    dryRun = false,
+  ): BudgetReserveResult {
+    if (items.length === 0) {
+      return { allowed: true, deduplicated: false };
+    }
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      const cleanReqId = (requestId || "").trim();
+      // 1. Check idempotent retry: if requestId is already recorded for all keys, do not double-charge
+      if (cleanReqId) {
+        let allDedup = true;
+        for (const item of items) {
+          const existing = this.db
+            .prepare(
+              "SELECT id FROM budget_ledger WHERE ledger_key = ? AND request_id = ? AND status IN ('reserved', 'committed') LIMIT 1",
+            )
+            .get(item.ledgerKey, cleanReqId);
+          if (!existing) {
+            allDedup = false;
+            break;
+          }
+        }
+        if (allDedup) {
+          this.db.exec("COMMIT;");
+          return { allowed: true, deduplicated: true };
+        }
+      }
+
+      // 2. Check every budget rule atomically inside the write lock
+      for (const item of items) {
+        const { used } = this.getBudgetUsage(item.ledgerKey, item.windowSeconds, nowMs);
+        const projected = used + item.delta;
+        if (projected > item.maxTotal) {
+          this.db.exec("ROLLBACK;");
+          return {
+            allowed: false,
+            deduplicated: false,
+            exceeded: {
+              ruleId: item.ruleId,
+              ledgerKey: item.ledgerKey,
+              used,
+              projected,
+              maxTotal: item.maxTotal,
+              remaining: Math.max(0, item.maxTotal - used),
+              windowSeconds: item.windowSeconds,
+            },
+          };
+        }
+      }
+
+      // 3. Commit reservation unless dryRun
+      if (!dryRun) {
+        const ins = this.db.prepare(
+          "INSERT INTO budget_ledger (ledger_key, request_id, amount, ts_ms, status) VALUES (?, ?, ?, ?, 'committed')",
+        );
+        for (const item of items) {
+          ins.run(item.ledgerKey, cleanReqId, item.delta, nowMs);
+        }
+      }
+      this.db.exec("COMMIT;");
+      return { allowed: true, deduplicated: false };
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;");
+      } catch {
+        // Ignore rollback failure
+      }
+      throw err;
+    }
+  }
+
+  public rollbackBudgetRequest(requestId: string): number {
+    const clean = (requestId || "").trim();
+    if (!clean) return 0;
+    const info = this.db
+      .prepare(
+        "UPDATE budget_ledger SET status = 'rolled_back' WHERE request_id = ? AND status IN ('reserved', 'committed')",
+      )
+      .run(clean);
+    return Number(info.changes ?? 0);
+  }
+
+  public resetBudgets(): void {
+    this.db.exec("DELETE FROM budget_ledger;");
   }
 }

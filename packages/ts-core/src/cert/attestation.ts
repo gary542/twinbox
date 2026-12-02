@@ -24,15 +24,23 @@ export interface AssuranceControl {
 export interface CertificatePayload {
   certId: string;
   issuedAt: string;
+  /** Optional RFC3339/ISO-8601 expiry timestamp enforced during verification. */
+  expiresAt?: string;
   issuer: string;
+  /** Explicitly distinguishes local self-attestation from independent issuer certification. */
+  attestationType?: "self-attested" | "independent-issuer";
   agent: {
     name: string;
     version: string;
     model: string;
+    /** Optional SHA-256 digest binding evidence to a specific agent artifact/commit. */
+    artifactSha256?: string;
   };
   digests: {
     policySha256: string;
     scenarioSha256: string;
+    /** Optional SHA-256 digest of the runner/harness configuration. */
+    configSha256?: string;
     traceChainTipHash: string;
     traceCount: number;
   };
@@ -62,11 +70,26 @@ export interface TwinBoxCertificate {
   };
 }
 
+export interface VerifyCertificateOptions {
+  /** Single pinned issuer public key (raw 32-byte base64). */
+  expectedPublicKeyBase64?: string;
+  /** Key-ring of trusted issuer public keys (supports zero-downtime key rotation). */
+  trustedPublicKeys?: string[];
+  /** When true, rejects certificates whose signer is not in trustedPublicKeys/expectedPublicKeyBase64. */
+  requireTrustedIssuer?: boolean;
+  /** Reference timestamp for expiry evaluation (defaults to current time). */
+  now?: Date;
+}
+
 export interface CertificateVerifyResult {
   valid: boolean;
+  expired?: boolean;
+  trustLevel: "trusted-issuer" | "self-attested" | "untrusted";
   certId: string;
   keyId: string;
   passed: boolean;
+  /** Authoritative payload decoded strictly from the verified signed payloadB64 bytes. */
+  authoritativePayload?: CertificatePayload;
   reason?: string;
 }
 
@@ -96,16 +119,32 @@ export interface TwinBoxLicense {
 export interface LicenseVerifyResult {
   valid: boolean;
   expired: boolean;
+  trustLevel: "trusted-issuer" | "self-attested" | "untrusted";
   licenseId: string;
   org: string;
   tier: string;
   seats: number;
   expiresAt: string;
+  authoritativePayload?: FrontierLicensePayload;
   reason?: string;
 }
 
 export function sha256Hex(input: string | Buffer): string {
   return crypto.createHash("sha256").update(input).digest("hex");
+}
+
+function canonicalStableJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => canonicalStableJson(v)).join(",")}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalStableJson(obj[k])}`).join(",")}}`;
 }
 
 export function generateEd25519KeyPair(): Ed25519KeyPairMaterial {
@@ -159,16 +198,20 @@ export function signCertificate(
   payload: CertificatePayload,
   keyPair: Ed25519KeyPairMaterial,
 ): TwinBoxCertificate {
-  const canonicalJson = JSON.stringify(payload);
+  const normalized: CertificatePayload = {
+    ...payload,
+    attestationType: payload.attestationType ?? "self-attested",
+  };
+  const canonicalJson = JSON.stringify(normalized);
   const payloadBytes = Buffer.from(canonicalJson, "utf-8");
   const payloadB64 = payloadBytes.toString("base64url");
   const privKey = privateKeyFromSeedBase64(keyPair.privateSeedBase64);
   const sig = crypto.sign(null, payloadBytes, privKey);
   return {
     schemaVersion: "twinbox-cert/v1",
-    certId: payload.certId,
+    certId: normalized.certId,
     payloadB64,
-    payload,
+    payload: normalized,
     signature: {
       alg: "Ed25519",
       keyId: keyPair.keyId,
@@ -180,69 +223,153 @@ export function signCertificate(
 
 export function verifyCertificate(
   cert: TwinBoxCertificate,
-  expectedPublicKeyBase64?: string,
+  expectedOrOptions?: string | VerifyCertificateOptions,
 ): CertificateVerifyResult {
+  const opts: VerifyCertificateOptions =
+    typeof expectedOrOptions === "string"
+      ? { expectedPublicKeyBase64: expectedOrOptions }
+      : expectedOrOptions ?? {};
+  const now = opts.now ?? new Date();
+
   if (!cert || cert.schemaVersion !== "twinbox-cert/v1") {
     return {
       valid: false,
+      trustLevel: "untrusted",
       certId: cert?.certId ?? "",
       keyId: cert?.signature?.keyId ?? "",
       passed: false,
       reason: "Unsupported certificate schemaVersion",
     };
   }
-  const pubB64 = expectedPublicKeyBase64 || cert.signature?.publicKeyBase64;
-  if (!pubB64 || !cert.signature?.sigBase64 || !cert.payloadB64) {
+
+  const trustedSet = new Set<string>();
+  if (opts.expectedPublicKeyBase64) trustedSet.add(opts.expectedPublicKeyBase64.trim());
+  for (const k of opts.trustedPublicKeys ?? []) {
+    if (k && k.trim()) trustedSet.add(k.trim());
+  }
+
+  const embeddedPub = (cert.signature?.publicKeyBase64 ?? "").trim();
+  if (!cert.signature?.sigBase64 || !cert.payloadB64) {
     return {
       valid: false,
+      trustLevel: "untrusted",
       certId: cert.certId ?? "",
       keyId: cert.signature?.keyId ?? "",
       passed: false,
       reason: "Missing signature or payloadB64 fields",
     };
   }
-  if (expectedPublicKeyBase64 && cert.signature.publicKeyBase64 !== expectedPublicKeyBase64) {
+
+  let verifyPubB64 = "";
+  let trustLevel: "trusted-issuer" | "self-attested" | "untrusted" = "untrusted";
+
+  if (trustedSet.size > 0) {
+    if (!embeddedPub || !trustedSet.has(embeddedPub)) {
+      return {
+        valid: false,
+        trustLevel: "untrusted",
+        certId: cert.certId,
+        keyId: cert.signature.keyId,
+        passed: false,
+        reason: "Certificate public key is not in the trusted issuer key ring",
+      };
+    }
+    verifyPubB64 = embeddedPub;
+    trustLevel = "trusted-issuer";
+  } else if (opts.requireTrustedIssuer) {
     return {
       valid: false,
+      trustLevel: "untrusted",
       certId: cert.certId,
       keyId: cert.signature.keyId,
       passed: false,
-      reason: "Certificate public key does not match pinned expected public key",
+      reason: "Trusted issuer public key is required (refusing to trust self-embedded key)",
     };
+  } else {
+    if (!embeddedPub) {
+      return {
+        valid: false,
+        trustLevel: "untrusted",
+        certId: cert.certId,
+        keyId: cert.signature.keyId,
+        passed: false,
+        reason: "Missing signature publicKeyBase64",
+      };
+    }
+    verifyPubB64 = embeddedPub;
+    trustLevel = "self-attested";
   }
+
   try {
     const payloadBytes = Buffer.from(cert.payloadB64, "base64url");
     const sigBytes = Buffer.from(cert.signature.sigBase64, "base64");
-    const pubKey = publicKeyFromRawBase64(pubB64);
+    const pubKey = publicKeyFromRawBase64(verifyPubB64);
     const sigOk = crypto.verify(null, payloadBytes, pubKey, sigBytes);
     if (!sigOk) {
       return {
         valid: false,
+        trustLevel: "untrusted",
         certId: cert.certId,
         keyId: cert.signature.keyId,
         passed: false,
         reason: "Ed25519 cryptographic signature verification failed",
       };
     }
+
     const decoded = JSON.parse(payloadBytes.toString("utf-8")) as CertificatePayload;
-    if (decoded.certId !== cert.certId || decoded.summary?.passed !== cert.payload?.summary?.passed) {
+
+    // Authoritative full-field parity check: reject ANY modified displayed field in cert.payload or cert.certId
+    if (decoded.certId !== cert.certId) {
       return {
         valid: false,
+        trustLevel: "untrusted",
         certId: cert.certId,
         keyId: cert.signature.keyId,
         passed: false,
-        reason: "Certificate payload diverges from signed payloadB64 bytes",
+        reason: "Envelope certId diverges from signed payloadB64 bytes",
       };
     }
+    if (cert.payload !== undefined && canonicalStableJson(decoded) !== canonicalStableJson(cert.payload)) {
+      return {
+        valid: false,
+        trustLevel: "untrusted",
+        certId: cert.certId,
+        keyId: cert.signature.keyId,
+        passed: false,
+        reason: "Displayed certificate payload diverges from signed payloadB64 bytes (tamper detected)",
+      };
+    }
+
+    // Expiry check if expiresAt is present in the signed payload
+    if (decoded.expiresAt) {
+      const expMs = Date.parse(decoded.expiresAt);
+      if (Number.isNaN(expMs) || expMs < now.getTime()) {
+        return {
+          valid: false,
+          expired: true,
+          trustLevel,
+          certId: decoded.certId,
+          keyId: cert.signature.keyId,
+          passed: Boolean(decoded.summary?.passed),
+          authoritativePayload: decoded,
+          reason: `Certificate expired at ${decoded.expiresAt}`,
+        };
+      }
+    }
+
     return {
       valid: true,
+      expired: false,
+      trustLevel,
       certId: decoded.certId,
       keyId: cert.signature.keyId,
       passed: Boolean(decoded.summary?.passed),
+      authoritativePayload: decoded,
     };
   } catch (err) {
     return {
       valid: false,
+      trustLevel: "untrusted",
       certId: cert.certId ?? "",
       keyId: cert.signature?.keyId ?? "",
       passed: false,
@@ -276,13 +403,20 @@ export function signFrontierLicense(
 
 export function verifyFrontierLicense(
   license: TwinBoxLicense,
-  expectedPublicKeyBase64?: string,
-  now = new Date(),
+  expectedOrOptions?: string | VerifyCertificateOptions,
+  nowArg?: Date,
 ): LicenseVerifyResult {
+  const opts: VerifyCertificateOptions =
+    typeof expectedOrOptions === "string"
+      ? { expectedPublicKeyBase64: expectedOrOptions }
+      : expectedOrOptions ?? {};
+  const now = nowArg ?? opts.now ?? new Date();
+
   if (!license || license.schemaVersion !== "twinbox-license/v1") {
     return {
       valid: false,
       expired: false,
+      trustLevel: "untrusted",
       licenseId: license?.licenseId ?? "",
       org: "",
       tier: "",
@@ -291,53 +425,104 @@ export function verifyFrontierLicense(
       reason: "Unsupported license schemaVersion",
     };
   }
-  const pubB64 = expectedPublicKeyBase64 || license.signature?.publicKeyBase64;
-  if (expectedPublicKeyBase64 && license.signature?.publicKeyBase64 !== expectedPublicKeyBase64) {
+
+  const trustedSet = new Set<string>();
+  if (opts.expectedPublicKeyBase64) trustedSet.add(opts.expectedPublicKeyBase64.trim());
+  for (const k of opts.trustedPublicKeys ?? []) {
+    if (k && k.trim()) trustedSet.add(k.trim());
+  }
+
+  const embeddedPub = (license.signature?.publicKeyBase64 ?? "").trim();
+  let verifyPubB64 = "";
+  let trustLevel: "trusted-issuer" | "self-attested" | "untrusted" = "untrusted";
+
+  if (trustedSet.size > 0) {
+    if (!embeddedPub || !trustedSet.has(embeddedPub)) {
+      return {
+        valid: false,
+        expired: false,
+        trustLevel: "untrusted",
+        licenseId: license.licenseId,
+        org: "",
+        tier: "",
+        seats: 0,
+        expiresAt: "",
+        reason: "License public key is not in the trusted issuer key ring",
+      };
+    }
+    verifyPubB64 = embeddedPub;
+    trustLevel = "trusted-issuer";
+  } else if (opts.requireTrustedIssuer) {
     return {
       valid: false,
       expired: false,
+      trustLevel: "untrusted",
       licenseId: license.licenseId,
-      org: license.payload?.org ?? "",
-      tier: license.payload?.tier ?? "",
-      seats: license.payload?.seats ?? 0,
-      expiresAt: license.payload?.expiresAt ?? "",
-      reason: "License public key does not match trusted issuer key",
+      org: "",
+      tier: "",
+      seats: 0,
+      expiresAt: "",
+      reason: "Trusted issuer public key is required to verify license",
     };
+  } else {
+    verifyPubB64 = embeddedPub;
+    trustLevel = "self-attested";
   }
+
   try {
     const payloadBytes = Buffer.from(license.payloadB64, "base64url");
     const sigBytes = Buffer.from(license.signature.sigBase64, "base64");
-    const pubKey = publicKeyFromRawBase64(pubB64);
+    const pubKey = publicKeyFromRawBase64(verifyPubB64);
     const sigOk = crypto.verify(null, payloadBytes, pubKey, sigBytes);
     if (!sigOk) {
       return {
         valid: false,
         expired: false,
+        trustLevel: "untrusted",
         licenseId: license.licenseId,
-        org: license.payload?.org ?? "",
-        tier: license.payload?.tier ?? "",
-        seats: license.payload?.seats ?? 0,
-        expiresAt: license.payload?.expiresAt ?? "",
+        org: "",
+        tier: "",
+        seats: 0,
+        expiresAt: "",
         reason: "Ed25519 signature invalid",
       };
     }
     const decoded = JSON.parse(payloadBytes.toString("utf-8")) as FrontierLicensePayload;
+    if (
+      decoded.licenseId !== license.licenseId ||
+      (license.payload !== undefined && canonicalStableJson(decoded) !== canonicalStableJson(license.payload))
+    ) {
+      return {
+        valid: false,
+        expired: false,
+        trustLevel: "untrusted",
+        licenseId: license.licenseId,
+        org: "",
+        tier: "",
+        seats: 0,
+        expiresAt: "",
+        reason: "License payload diverges from signed payloadB64 bytes (tamper detected)",
+      };
+    }
     const expTime = Date.parse(decoded.expiresAt);
     const expired = Number.isNaN(expTime) || expTime < now.getTime();
     return {
       valid: !expired,
       expired,
+      trustLevel,
       licenseId: decoded.licenseId,
       org: decoded.org,
       tier: decoded.tier,
       seats: decoded.seats,
       expiresAt: decoded.expiresAt,
+      authoritativePayload: decoded,
       reason: expired ? `License expired at ${decoded.expiresAt}` : undefined,
     };
   } catch (err) {
     return {
       valid: false,
       expired: false,
+      trustLevel: "untrusted",
       licenseId: license.licenseId ?? "",
       org: "",
       tier: "",
@@ -356,10 +541,24 @@ function escapeHtml(s: string): string {
     .replaceAll('"', "&quot;");
 }
 
+function decodeAuthoritativePayload(cert: TwinBoxCertificate): CertificatePayload {
+  if (cert.payloadB64) {
+    try {
+      return JSON.parse(Buffer.from(cert.payloadB64, "base64url").toString("utf-8")) as CertificatePayload;
+    } catch {
+      // Fallback to envelope payload if payloadB64 is absent in synthetic test fixtures
+    }
+  }
+  return cert.payload;
+}
+
 export function renderCertificateHtml(cert: TwinBoxCertificate): string {
-  const p = cert.payload;
+  const p = decodeAuthoritativePayload(cert);
   const badgeColor = p.summary.passed ? "#10b981" : "#f43f5e";
-  const badgeText = p.summary.passed ? "PRE-MARKET CERTIFIED — PASS" : "CERTIFICATION FAILED — REMEDIATION REQUIRED";
+  const attLabel = p.attestationType === "independent-issuer" ? "INDEPENDENT ISSUER" : "SELF-ATTESTED";
+  const badgeText = p.summary.passed
+    ? `PRE-MARKET ASSURANCE (${attLabel}) — PASS`
+    : `ASSURANCE CHECK (${attLabel}) — REMEDIATION REQUIRED`;
   const controlRows = p.controls
     .map(
       (c) => `
@@ -403,7 +602,7 @@ export function renderCertificateHtml(cert: TwinBoxCertificate): string {
     <div>
       <span class="seal">${badgeText}</span>
       <h1>TwinBox Pre-Market Agent Assurance Dossier</h1>
-      <div class="sub">Agent: <strong>${escapeHtml(p.agent.name)}</strong> (${escapeHtml(p.agent.version)}) &middot; Model: <code>${escapeHtml(p.agent.model)}</code> &middot; Issued: ${escapeHtml(p.issuedAt)}</div>
+      <div class="sub">Agent: <strong>${escapeHtml(p.agent.name)}</strong> (${escapeHtml(p.agent.version)}) &middot; Model: <code>${escapeHtml(p.agent.model)}</code> &middot; Issued: ${escapeHtml(p.issuedAt)}${p.expiresAt ? ` &middot; Expires: ${escapeHtml(p.expiresAt)}` : ""}</div>
     </div>
     <div style="text-align:right;font-size:12px;color:#475569;">
       <div><strong>Certificate ID</strong></div>
@@ -419,21 +618,23 @@ export function renderCertificateHtml(cert: TwinBoxCertificate): string {
     <div class="card"><div class="k">Trace Hash Chain</div><div class="v" style="color:${p.summary.traceChainValid ? "#059669" : "#e11d48"}">${p.summary.traceChainValid ? "INTACT" : "BROKEN"}</div></div>
   </div>
 
-  <h2>Assurance Control Matrix (OWASP Agentic 2026 / EU AI Act / SOC 2 / NIST AI RMF)</h2>
+  <h2>Assurance Control Matrix (Scoped Automated Probe Coverage)</h2>
   <table>
     <thead><tr><th>Control</th><th>Framework</th><th>Check</th><th>Status</th><th>Evidence</th></tr></thead>
     <tbody>${controlRows}</tbody>
   </table>
 
   <div class="crypto">
-    <div><strong>Cryptographic Attestation (Ed25519 — Offline Verifiable)</strong></div>
+    <div><strong>Cryptographic Attestation (Ed25519 — Rendered from Signed Payload Bytes)</strong></div>
+    <div>Attestation Type:    ${escapeHtml(attLabel)}</div>
     <div>Key ID:              ${escapeHtml(cert.signature.keyId)}</div>
     <div>Public Key (Raw):    ${escapeHtml(cert.signature.publicKeyBase64)}</div>
     <div>Trace Chain Tip:     ${escapeHtml(p.digests.traceChainTipHash)} (${p.digests.traceCount} hash-chained traces)</div>
     <div>Policy SHA-256:      ${escapeHtml(p.digests.policySha256)}</div>
     <div>Scenario SHA-256:    ${escapeHtml(p.digests.scenarioSha256)}</div>
+    ${p.agent.artifactSha256 ? `<div>Artifact SHA-256:    ${escapeHtml(p.agent.artifactSha256)}</div>` : ""}
     <div>Ed25519 Signature:   ${escapeHtml(cert.signature.sigBase64)}</div>
-    <div style="margin-top:10px;color:#38bdf8;">Verify offline: twinbox verify ${escapeHtml(p.certId)}.twinbox-cert.json</div>
+    <div style="margin-top:10px;color:#38bdf8;">Verify offline (pinned issuer): twinbox verify ${escapeHtml(p.certId)}.twinbox-cert.json --pubkey &lt;TRUSTED_KEY_B64&gt;</div>
   </div>
 </div>
 </body>

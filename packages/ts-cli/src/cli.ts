@@ -289,17 +289,34 @@ export function createCliProgram(): Command {
     .command("guard")
     .description("Start the live MCP Policy Guardrail Proxy (HTTP or stdio)")
     .option("--policy <path>", "Path to policy.yaml file")
+    .option("--profile <profile>", "Runtime policy profile: dev (default) or production (fail-closed)")
     .requiredOption("--upstream <urlOrCmd>", "Upstream MCP HTTP URL or stdio command")
     .option("-p, --port <port>", "HTTP listen port for Streamable HTTP MCP proxy", "4320")
     .option("--host <host>", "HTTP bind host", "127.0.0.1")
     .option("--stdio", "Run in stdio JSON-RPC proxy mode instead of HTTP", false)
-    .option("-d, --data-dir <dir>", "Data directory for SQLite trace logging", ".twinbox")
+    .option("-d, --data-dir <dir>", "Data directory for SQLite trace & durable budget logging", ".twinbox")
     .option("-s, --sandbox <id>", "Sandbox ID", "default")
     .option("--studio-url <url>", "Optional TwinBox Studio URL")
-    .option("--record-shadow <path>", "Record PII-scrubbed, pseudonymized shadow traffic to a JSONL file")
+    .option("--identity-secret <secret>", "HMAC-SHA256 secret for verifying X-TwinBox-Identity-Token headers")
+    .option("--require-signed-identity", "Reject unsigned/spoofed X-TwinBox-* headers", false)
+    .option("--allowed-upstream-hosts <csv>", "Comma-separated allowlist of permitted HTTP upstream hostnames")
+    .option("--upstream-auth-header <header>", "Credential header injected only on the guard->upstream hop (Name: Value)")
+    .option("--offline", "Disable all outbound studio/cloud egress calls", false)
+    .option("--record-shadow <path>", "Record scrubbed shadow traffic to a 0600 JSONL file (opt-in)")
+    .option("--shadow-allow-fields <csv>", "Schema-aware allowlist of argument fields retained in shadow recordings")
+    .option("--shadow-omit-responses", "Drop upstream response bodies from shadow recordings", false)
+    .option("--shadow-retention-days <days>", "Retention window (days) stamped on shadow records", "7")
     .action(async (opts) => {
+      const splitCsv = (raw?: string): string[] | undefined =>
+        raw
+          ? raw
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined;
       const proxy = new McpGuardProxy({
         policyPath: opts.policy,
+        profile: opts.profile === "production" || opts.profile === "dev" ? opts.profile : undefined,
         upstream: opts.upstream,
         port: Number(opts.port),
         host: opts.host,
@@ -307,7 +324,15 @@ export function createCliProgram(): Command {
         dataDir: opts.dataDir,
         sandboxId: opts.sandbox,
         studioUrl: opts.studioUrl,
+        identitySecret: opts.identitySecret,
+        requireSignedIdentity: Boolean(opts.requireSignedIdentity),
+        allowedUpstreamHosts: splitCsv(opts.allowedUpstreamHosts),
+        upstreamAuthHeader: opts.upstreamAuthHeader,
+        offline: Boolean(opts.offline),
         recordShadowPath: opts.recordShadow ? path.resolve(opts.recordShadow) : undefined,
+        shadowAllowFields: splitCsv(opts.shadowAllowFields),
+        shadowOmitResponses: Boolean(opts.shadowOmitResponses),
+        shadowRetentionDays: opts.shadowRetentionDays ? Number(opts.shadowRetentionDays) : undefined,
       });
 
       const shutdown = async () => {
@@ -322,6 +347,7 @@ export function createCliProgram(): Command {
       } else {
         const info = await proxy.startHttp();
         console.log(`TwinBox MCP Guard Proxy listening on ${info.url}/mcp`);
+        console.log(`  Profile : ${proxy.profile} (offline=${proxy.offline})`);
         console.log(`  Upstream: ${opts.upstream}`);
         console.log(`  Policy  : ${opts.policy ?? "(persisted/default)"}`);
       }
@@ -728,11 +754,23 @@ export function createCliProgram(): Command {
   program
     .command("verify")
     .argument("<certFile>", "Path to .twinbox-cert.json certificate")
-    .option("--pubkey <base64>", "Optional pinned Ed25519 raw 32-byte public key (base64)")
+    .option("--pubkey <base64>", "Pinned Ed25519 raw 32-byte public key (base64)")
+    .option("--trusted-key <csv>", "Comma-separated trusted issuer Ed25519 public key ring (supports rotation)")
+    .option("--require-trusted-issuer", "Reject self-signed certificates without a matching trusted issuer key", false)
     .description("Cryptographically verify a TwinBox Pre-Market Assurance Certificate completely offline")
     .action((certFile: string, opts) => {
       const raw = JSON.parse(fs.readFileSync(path.resolve(certFile), "utf-8")) as TwinBoxCertificate;
-      const result = verifyCertificate(raw, opts.pubkey);
+      const trustedPublicKeys = opts.trustedKey
+        ? String(opts.trustedKey)
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : undefined;
+      const result = verifyCertificate(raw, {
+        expectedPublicKeyBase64: opts.pubkey,
+        trustedPublicKeys,
+        requireTrustedIssuer: Boolean(opts.requireTrustedIssuer),
+      });
       console.log(JSON.stringify(result, null, 2));
       if (!result.valid) {
         process.exit(1);
@@ -763,11 +801,23 @@ export function createCliProgram(): Command {
   licenseCmd
     .command("verify")
     .argument("<licenseFile>", "Path to Ed25519-signed license JSON")
-    .option("--pubkey <base64>", "Optional pinned issuer Ed25519 public key (base64)")
+    .option("--pubkey <base64>", "Pinned issuer Ed25519 public key (base64)")
+    .option("--trusted-key <csv>", "Comma-separated trusted issuer Ed25519 public key ring")
+    .option("--require-trusted-issuer", "Reject self-signed licenses without a trusted issuer key", false)
     .description("Verify an offline Air-Gapped Frontier license completely offline")
     .action((licenseFile: string, opts) => {
       const raw = JSON.parse(fs.readFileSync(path.resolve(licenseFile), "utf-8")) as TwinBoxLicense;
-      const res = verifyFrontierLicense(raw, opts.pubkey);
+      const trustedPublicKeys = opts.trustedKey
+        ? String(opts.trustedKey)
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : undefined;
+      const res = verifyFrontierLicense(raw, {
+        expectedPublicKeyBase64: opts.pubkey,
+        trustedPublicKeys,
+        requireTrustedIssuer: Boolean(opts.requireTrustedIssuer),
+      });
       console.log(JSON.stringify(res, null, 2));
       if (!res.valid) {
         process.exit(1);

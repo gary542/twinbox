@@ -14,13 +14,45 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/twinbox-dev/twinbox/internal/chaos"
+	"github.com/twinbox-dev/twinbox/internal/storage"
 )
 
+const (
+	ProfileDev        = "dev"
+	ProfileProduction = "production"
+)
+
+// ResolveProfile determines whether to run in "dev" or strict fail-closed "production" mode.
+func ResolveProfile(explicit string) string {
+	v := strings.ToLower(strings.TrimSpace(explicit))
+	if v == "production" || v == "prod" {
+		return ProfileProduction
+	}
+	if v == "dev" {
+		return ProfileDev
+	}
+	env := strings.ToLower(strings.TrimSpace(os.Getenv("TWINBOX_PROFILE")))
+	if env == "production" || env == "prod" {
+		return ProfileProduction
+	}
+	return ProfileDev
+}
+
+func isValidAction(action string) bool {
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "allow", "deny", "require_approval", "warn":
+		return true
+	default:
+		return false
+	}
+}
+
 type BudgetConfig struct {
-	Field         string  `json:"field,omitempty" yaml:"field,omitempty"`
-	MaxTotal      float64 `json:"max_total" yaml:"max_total"`
-	WindowSeconds float64 `json:"window_seconds,omitempty" yaml:"window_seconds,omitempty"`
-	Scope         string  `json:"scope,omitempty" yaml:"scope,omitempty"` // global | workflow | agent
+	Field                  string  `json:"field,omitempty" yaml:"field,omitempty"`
+	MaxTotal               float64 `json:"max_total" yaml:"max_total"`
+	WindowSeconds          float64 `json:"window_seconds,omitempty" yaml:"window_seconds,omitempty"`
+	Scope                  string  `json:"scope,omitempty" yaml:"scope,omitempty"` // global | workflow | agent
+	ReleaseOnUpstreamError bool    `json:"release_on_upstream_error,omitempty" yaml:"release_on_upstream_error,omitempty"`
 }
 
 type BudgetStatus struct {
@@ -89,6 +121,7 @@ type EvalInput struct {
 	Payload         string         `json:"payload,omitempty"`
 	DryRun          bool           `json:"dryRun,omitempty"`
 	NowMs           int64          `json:"nowMs,omitempty"`
+	RequestID       string         `json:"requestId,omitempty"`
 	AgentID         string         `json:"agentId,omitempty"`
 	AgentRole       string         `json:"agentRole,omitempty"`
 	DelegatorID     string         `json:"delegatorId,omitempty"`
@@ -150,68 +183,201 @@ type budgetLedgerEntry struct {
 	amount float64
 }
 
+type EngineOptions struct {
+	Profile     string
+	BudgetStore *storage.Store
+}
+
 type Engine struct {
 	mu           sync.Mutex
+	profile      string
+	budgetStore  *storage.Store
 	doc          Document
 	budgetLedger map[string][]budgetLedgerEntry
+	seenReqIDs   map[string]map[string]bool
 }
 
 func NewEngine(doc *Document) *Engine {
-	d := Document{
-		Version:       "1",
-		Name:          "default",
-		DefaultAction: "allow",
-		Rules:         []Rule{},
+	eng, _ := NewEngineWithOptions(doc, EngineOptions{Profile: ProfileDev})
+	return eng
+}
+
+func NewEngineWithOptions(doc *Document, opts EngineOptions) (*Engine, error) {
+	prof := ResolveProfile(opts.Profile)
+	if doc == nil {
+		if prof == ProfileProduction {
+			return nil, fmt.Errorf("twinbox production profile requires an explicit policy file or YAML (fail-closed)")
+		}
+		d := Document{
+			Version:       "1",
+			Name:          "default",
+			DefaultAction: "allow",
+			Rules:         []Rule{},
+		}
+		b, _ := yaml.Marshal(d)
+		d.YAML = string(b)
+		return &Engine{
+			profile:      prof,
+			budgetStore:  opts.BudgetStore,
+			doc:          d,
+			budgetLedger: map[string][]budgetLedgerEntry{},
+			seenReqIDs:   map[string]map[string]bool{},
+		}, nil
 	}
-	if doc != nil {
-		d = *doc
-		if d.Version == "" {
-			d.Version = "1"
-		}
-		if d.DefaultAction == "" {
-			d.DefaultAction = "allow"
-		}
-		if d.Rules == nil {
-			d.Rules = []Rule{}
-		}
+	d, err := ValidateAndNormalize(*doc, prof)
+	if err != nil {
+		return nil, err
 	}
 	if d.YAML == "" {
 		b, _ := yaml.Marshal(d)
 		d.YAML = string(b)
 	}
 	return &Engine{
+		profile:      prof,
+		budgetStore:  opts.BudgetStore,
 		doc:          d,
 		budgetLedger: map[string][]budgetLedgerEntry{},
-	}
+		seenReqIDs:   map[string]map[string]bool{},
+	}, nil
 }
 
-func ParseYAML(raw []byte) (*Document, error) {
-	var doc Document
-	if err := yaml.Unmarshal(raw, &doc); err != nil {
-		return nil, fmt.Errorf("parse policy yaml: %w", err)
+func (e *Engine) Profile() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.profile
+}
+
+func (e *Engine) SetBudgetStore(st *storage.Store) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.budgetStore = st
+}
+
+func (e *Engine) RollbackBudgetRequest(requestID string) (int64, error) {
+	e.mu.Lock()
+	st := e.budgetStore
+	e.mu.Unlock()
+	if st == nil || strings.TrimSpace(requestID) == "" {
+		return 0, nil
 	}
+	return st.RollbackBudgetRequest(requestID)
+}
+
+func (e *Engine) ShouldReleaseBudgetOnUpstreamError(toolOrRoute string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, r := range e.doc.Rules {
+		if !r.IsEnabled() || r.Budget == nil {
+			continue
+		}
+		if r.Budget.ReleaseOnUpstreamError && chaos.MatchesTarget(r.ToolOrRoute, toolOrRoute) {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateAndNormalize checks actions, regexes, and budget limits strictly when profile == "production".
+func ValidateAndNormalize(doc Document, profile string) (Document, error) {
+	strict := ResolveProfile(profile) == ProfileProduction
 	if doc.Version == "" {
 		doc.Version = "1"
 	}
-	if doc.DefaultAction == "" {
-		doc.DefaultAction = "allow"
+	if strings.TrimSpace(doc.DefaultAction) == "" {
+		if strict {
+			doc.DefaultAction = "deny"
+		} else {
+			doc.DefaultAction = "allow"
+		}
+	} else if !isValidAction(doc.DefaultAction) {
+		if strict {
+			return Document{}, fmt.Errorf("invalid policy default_action %q in production profile", doc.DefaultAction)
+		}
+		doc.DefaultAction = "deny"
 	}
 	if doc.Rules == nil {
 		doc.Rules = []Rule{}
 	}
-	doc.YAML = string(raw)
-	return &doc, nil
+	for i := range doc.Rules {
+		r := &doc.Rules[i]
+		if r.ID == "" {
+			r.ID = fmt.Sprintf("rule-%d", i+1)
+		}
+		if strings.TrimSpace(r.Action) == "" {
+			if strict {
+				return Document{}, fmt.Errorf("policy rule %q missing required action in production profile", r.ID)
+			}
+			r.Action = "allow"
+		} else if !isValidAction(r.Action) {
+			if strict {
+				return Document{}, fmt.Errorf("invalid action %q on policy rule %q in production profile", r.Action, r.ID)
+			}
+			r.Action = "deny"
+		}
+		if strict && strings.TrimSpace(r.PayloadRegex) != "" {
+			if _, err := regexp.Compile(r.PayloadRegex); err != nil {
+				return Document{}, fmt.Errorf("invalid payload_regex on rule %q: %w", r.ID, err)
+			}
+		}
+		if strict && r.Budget != nil && (math.IsNaN(r.Budget.MaxTotal) || math.IsInf(r.Budget.MaxTotal, 0) || r.Budget.MaxTotal < 0) {
+			return Document{}, fmt.Errorf("invalid budget max_total on rule %q", r.ID)
+		}
+	}
+	return doc, nil
+}
+
+func ParseYAML(raw []byte) (*Document, error) {
+	return ParseYAMLWithProfile(raw, ProfileDev)
+}
+
+func ParseYAMLWithProfile(raw []byte, profile string) (*Document, error) {
+	strict := ResolveProfile(profile) == ProfileProduction
+	if strings.TrimSpace(string(raw)) == "" {
+		if strict {
+			return nil, fmt.Errorf("empty policy YAML rejected in production profile (fail-closed)")
+		}
+	}
+	// Verify root YAML node is a mapping in production mode
+	if strict {
+		var node yaml.Node
+		if err := yaml.Unmarshal(raw, &node); err != nil {
+			return nil, fmt.Errorf("parse policy yaml: %w", err)
+		}
+		if len(node.Content) == 0 || node.Content[0].Kind != yaml.MappingNode {
+			return nil, fmt.Errorf("policy YAML must be a mapping object in production profile")
+		}
+	}
+	var doc Document
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return nil, fmt.Errorf("parse policy yaml: %w", err)
+	}
+	norm, err := ValidateAndNormalize(doc, profile)
+	if err != nil {
+		return nil, err
+	}
+	norm.YAML = string(raw)
+	return &norm, nil
 }
 
 func LoadFile(path string) (*Document, error) {
+	return LoadFileWithProfile(path, ProfileDev)
+}
+
+func LoadFileWithProfile(path, profile string) (*Document, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	return ParseYAML(b)
+	return ParseYAMLWithProfile(b, profile)
 }
 
 func (e *Engine) pruneAndSumLocked(ruleID string, windowSeconds float64, nowMs int64) (float64, int) {
+	if e.budgetStore != nil {
+		used, cnt, err := e.budgetStore.GetBudgetUsage(ruleID, windowSeconds, nowMs)
+		if err == nil {
+			return used, cnt
+		}
+	}
 	entries := e.budgetLedger[ruleID]
 	if len(entries) == 0 {
 		return 0, 0
@@ -238,6 +404,10 @@ func (e *Engine) ResetBudgets() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.budgetLedger = map[string][]budgetLedgerEntry{}
+	e.seenReqIDs = map[string]map[string]bool{}
+	if e.budgetStore != nil {
+		_ = e.budgetStore.ResetBudgets()
+	}
 }
 
 func (e *Engine) getBudgetStatusesLocked(nowMs int64) []BudgetStatus {
@@ -319,6 +489,10 @@ func (e *Engine) SetDocument(doc Document) {
 	}
 	e.doc = doc
 	e.budgetLedger = map[string][]budgetLedgerEntry{}
+	e.seenReqIDs = map[string]map[string]bool{}
+	if e.budgetStore != nil {
+		_ = e.budgetStore.ResetBudgets()
+	}
 }
 
 func actionPriority(action string) int {
@@ -393,11 +567,13 @@ func (e *Engine) Evaluate(in EvalInput) EvalResult {
 		"workflow_id":      workflowID,
 	}
 
-	type pendingCommit struct {
-		ledgerKey string
-		delta     float64
+	type budgetCandidate struct {
+		rule  Rule
+		field string
+		scope string
+		item  storage.BudgetCheckItem
 	}
-	var commits []pendingCommit
+	var budgetCandidates []budgetCandidate
 
 	var best *EvalResult
 	bestPrio := -1
@@ -436,7 +612,18 @@ func (e *Engine) Evaluate(in EvalInput) EvalResult {
 		}
 		if strings.TrimSpace(r.PayloadRegex) != "" {
 			re, err := regexp.Compile(r.PayloadRegex)
-			if err != nil || !re.MatchString(serialized) {
+			if err != nil {
+				if e.profile == ProfileProduction {
+					return EvalResult{
+						Decision: "deny",
+						RuleID:   "policy_eval_error",
+						Severity: "critical",
+						Message:  fmt.Sprintf("Fail-closed: invalid payload_regex on rule %q: %v", r.ID, err),
+					}
+				}
+				continue
+			}
+			if !re.MatchString(serialized) {
 				continue
 			}
 		}
@@ -458,56 +645,28 @@ func (e *Engine) Evaluate(in EvalInput) EvalResult {
 			} else {
 				field = "calls"
 			}
+			scope := strings.ToLower(strings.TrimSpace(r.Budget.Scope))
 			ledgerKey := r.ID
-			switch strings.ToLower(strings.TrimSpace(r.Budget.Scope)) {
+			switch scope {
 			case "workflow":
 				ledgerKey = r.ID + "::wf::" + workflowID
 			case "agent":
 				ledgerKey = r.ID + "::ag::" + agentID
+			default:
+				scope = "global"
 			}
-			used, _ := e.pruneAndSumLocked(ledgerKey, win, nowMs)
-			projected := used + delta
-			commits = append(commits, pendingCommit{ledgerKey: ledgerKey, delta: delta})
-			if projected <= r.Budget.MaxTotal {
-				continue
-			}
-			rem := r.Budget.MaxTotal - used
-			if rem < 0 {
-				rem = 0
-			}
-			sev := r.Severity
-			if sev == "" {
-				if r.Action == "deny" {
-					sev = "critical"
-				} else {
-					sev = "warning"
-				}
-			}
-			msg := r.Message
-			if msg == "" {
-				msg = fmt.Sprintf("Cumulative budget cap exceeded for %s: %.0f > %.0f", r.ID, projected, r.Budget.MaxTotal)
-			}
-			res := EvalResult{
-				Decision: r.Action,
-				RuleID:   r.ID,
-				Severity: sev,
-				Message:  msg,
-				Budget: &BudgetDecisionInfo{
+			budgetCandidates = append(budgetCandidates, budgetCandidate{
+				rule:  r,
+				field: field,
+				scope: scope,
+				item: storage.BudgetCheckItem{
 					RuleID:        r.ID,
-					Field:         field,
-					Used:          used,
-					Projected:     projected,
+					LedgerKey:     ledgerKey,
+					Delta:         delta,
 					MaxTotal:      r.Budget.MaxTotal,
-					Remaining:     rem,
 					WindowSeconds: win,
 				},
-			}
-			prio := actionPriority(r.Action)
-			if prio > bestPrio {
-				bestPrio = prio
-				cp := res
-				best = &cp
-			}
+			})
 			continue
 		}
 
@@ -529,23 +688,166 @@ func (e *Engine) Evaluate(in EvalInput) EvalResult {
 		}
 	}
 
-	var final EvalResult
-	if best != nil {
-		final = *best
-	} else {
-		def := doc.DefaultAction
-		if def == "" {
+	def := doc.DefaultAction
+	if def == "" {
+		if e.profile == ProfileProduction {
+			def = "deny"
+		} else {
 			def = "allow"
 		}
-		final = EvalResult{Decision: def}
 	}
+	provisionalDecision := def
+	if best != nil {
+		provisionalDecision = best.Decision
+	}
+	provisionallyAllowed := provisionalDecision == "allow" || provisionalDecision == "warn"
 
-	if (final.Decision == "allow" || final.Decision == "warn") && !in.DryRun && len(commits) > 0 {
-		for _, c := range commits {
-			e.budgetLedger[c.ledgerKey] = append(e.budgetLedger[c.ledgerKey], budgetLedgerEntry{ts: nowMs, amount: c.delta})
+	if provisionallyAllowed && len(budgetCandidates) > 0 {
+		if e.budgetStore != nil {
+			items := make([]storage.BudgetCheckItem, len(budgetCandidates))
+			for i, c := range budgetCandidates {
+				items[i] = c.item
+			}
+			reserveRes, err := e.budgetStore.TryReserveBudgets(items, nowMs, in.RequestID, in.DryRun)
+			if err != nil {
+				return EvalResult{
+					Decision: "deny",
+					RuleID:   "budget_store_error",
+					Severity: "critical",
+					Message:  fmt.Sprintf("Fail-closed: durable budget ledger error: %v", err),
+				}
+			}
+			if !reserveRes.Allowed && reserveRes.Exceeded != nil {
+				ex := reserveRes.Exceeded
+				cand := budgetCandidates[0]
+				for _, c := range budgetCandidates {
+					if c.rule.ID == ex.RuleID {
+						cand = c
+						break
+					}
+				}
+				sev := cand.rule.Severity
+				if sev == "" {
+					if cand.rule.Action == "deny" {
+						sev = "critical"
+					} else {
+						sev = "warning"
+					}
+				}
+				msg := cand.rule.Message
+				if msg == "" {
+					msg = fmt.Sprintf("Cumulative budget cap exceeded for %s (%s): %.0f > %.0f", cand.rule.ID, cand.scope, ex.Projected, ex.MaxTotal)
+				}
+				res := EvalResult{
+					Decision: cand.rule.Action,
+					RuleID:   cand.rule.ID,
+					Severity: sev,
+					Message:  msg,
+					Budget: &BudgetDecisionInfo{
+						RuleID:        cand.rule.ID,
+						Field:         cand.field,
+						Used:          ex.Used,
+						Projected:     ex.Projected,
+						MaxTotal:      ex.MaxTotal,
+						Remaining:     ex.Remaining,
+						WindowSeconds: ex.WindowSeconds,
+					},
+				}
+				if actionPriority(cand.rule.Action) > bestPrio {
+					bestPrio = actionPriority(cand.rule.Action)
+					cp := res
+					best = &cp
+				}
+			}
+		} else {
+			reqID := strings.TrimSpace(in.RequestID)
+			allDedup := false
+			if reqID != "" {
+				allDedup = true
+				for _, c := range budgetCandidates {
+					if e.seenReqIDs[c.item.LedgerKey] == nil || !e.seenReqIDs[c.item.LedgerKey][reqID] {
+						allDedup = false
+						break
+					}
+				}
+			}
+			if !allDedup {
+				var exceeded *budgetCandidate
+				var exceededUsed float64
+				for i := range budgetCandidates {
+					c := &budgetCandidates[i]
+					used, _ := e.pruneAndSumLocked(c.item.LedgerKey, c.item.WindowSeconds, nowMs)
+					if used+c.item.Delta > c.item.MaxTotal {
+						exceeded = c
+						exceededUsed = used
+						break
+					}
+				}
+				if exceeded != nil {
+					projected := exceededUsed + exceeded.item.Delta
+					rem := exceeded.item.MaxTotal - exceededUsed
+					if rem < 0 {
+						rem = 0
+					}
+					sev := exceeded.rule.Severity
+					if sev == "" {
+						if exceeded.rule.Action == "deny" {
+							sev = "critical"
+						} else {
+							sev = "warning"
+						}
+					}
+					msg := exceeded.rule.Message
+					if msg == "" {
+						msg = fmt.Sprintf("Cumulative budget cap exceeded for %s: %.0f > %.0f", exceeded.rule.ID, projected, exceeded.item.MaxTotal)
+					}
+					res := EvalResult{
+						Decision: exceeded.rule.Action,
+						RuleID:   exceeded.rule.ID,
+						Severity: sev,
+						Message:  msg,
+						Budget: &BudgetDecisionInfo{
+							RuleID:        exceeded.rule.ID,
+							Field:         exceeded.field,
+							Used:          exceededUsed,
+							Projected:     projected,
+							MaxTotal:      exceeded.item.MaxTotal,
+							Remaining:     rem,
+							WindowSeconds: exceeded.item.WindowSeconds,
+						},
+					}
+					if actionPriority(exceeded.rule.Action) > bestPrio {
+						bestPrio = actionPriority(exceeded.rule.Action)
+						cp := res
+						best = &cp
+					}
+				} else if !in.DryRun {
+					for _, c := range budgetCandidates {
+						e.budgetLedger[c.item.LedgerKey] = append(e.budgetLedger[c.item.LedgerKey], budgetLedgerEntry{ts: nowMs, amount: c.item.Delta})
+						if reqID != "" {
+							if e.seenReqIDs[c.item.LedgerKey] == nil {
+								e.seenReqIDs[c.item.LedgerKey] = map[string]bool{}
+							}
+							e.seenReqIDs[c.item.LedgerKey][reqID] = true
+						}
+					}
+				}
+			}
 		}
 	}
-	return final
+
+	if best != nil {
+		return *best
+	}
+	if def == "deny" {
+		return EvalResult{
+			Decision: "deny",
+			RuleID:   "default_deny",
+			Severity: "critical",
+			Message:  "Denied by default_action: deny (production fail-closed policy).",
+		}
+	}
+	return EvalResult{Decision: def}
 }
 
 func firstNonEmpty(vals ...string) string {

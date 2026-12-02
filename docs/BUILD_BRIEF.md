@@ -372,29 +372,51 @@ flowchart LR
 ```mermaid
 flowchart LR
     Live["Live Production MCP Traffic"] --> Guard["twinbox guard --record-shadow"]
-    Guard --> Scrub["Deterministic PII Pseudonymizer\n+ Secret Redactor"]
-    Scrub --> JSONL["Scrubbed shadow.jsonl\n(user_001@synthetic.twinbox.local,\n[REDACTED:STRIPE_KEY])"]
+    Guard --> Scrub["Best-Effort PII/Secret Scrubber\n+ Optional Schema Allowlist (0600)"]
+    Scrub --> JSONL["Minimized shadow.jsonl\n(user_001, +1-555-0101, 198.51.100.1,\n[OMITTED:NOT_ALLOWLISTED])"]
     JSONL --> Import["twinbox import-shadow"]
     Import --> Scenario["Standalone scenario.yaml\n(Auto-Seeded Twins + Replay Steps)"]
     Scenario --> Replay["twinbox run (Offline CI Regression PASS)"]
+```
+
+### 2.14 Enterprise Security Hardening — Gates A, B & C
+
+Implemented identically across both TypeScript and Go editions to harden enterprise trust boundaries before production deployment:
+- **Gate A — Fail-Closed Production Policy & Authenticated Identity Isolation:**
+  - `--profile production` (`TWINBOX_PROFILE=production`) refuses startup on missing, empty, or malformed policies, unknown actions, or invalid regexes, defaults omitted `default_action` to `deny`, and fails closed on runtime eval errors.
+  - HMAC-SHA256 `X-TwinBox-Identity-Token` authentication (`--identity-secret --require-signed-identity`) verifies `agentId`, `agentRole`, `delegatorRole`, `allowedDelegators`, `workflowId`, and `exp` in constant time, rejecting spoofed plaintext `X-TwinBox-*` headers (`-32001`).
+  - `--allowed-upstream-hosts` blocks unapproved HTTP egress targets; `--upstream-auth-header` injects upstream credentials solely on the guard->upstream hop; `--offline` / `TWINBOX_OFFLINE=1` hard-blocks all outbound Cloud/Studio calls.
+- **Gate B — Attestation Trust Rings, Durable SQLite Budgets & Shadow Minimization:**
+  - Ed25519 verification decodes `payloadB64` as the authoritative payload, rejects ANY tampered outer display field, distinguishes `trusted-issuer` vs `self-attested`, enforces `expiresAt`, and supports key rotation via `--trusted-key <k1,k2>` + `--require-trusted-issuer`.
+  - Spend budgets persist in SQLite `budget_ledger` with atomic `BEGIN IMMEDIATE` transactions (`PRAGMA busy_timeout = 5000`), surviving restarts and concurrent instances, deduplicating `X-TwinBox-Idempotency-Key` retries, and supporting rollback on upstream failure (`release_on_upstream_error: true`).
+  - Shadow recording enforces `0o600` file permissions (`0o700` dir), scrubs phones/IPv4/IPv6/JWT/Bearer/PEM/sensitive keys, and supports `--shadow-allow-fields` + `--shadow-omit-responses` + `--shadow-retention-days`.
+- **Gate C — Coverage Matrix & Private Deployment Docs:** See [`docs/ASSURANCE_COVERAGE_AND_EVIDENCE.md`](./ASSURANCE_COVERAGE_AND_EVIDENCE.md) and [`docs/PRIVATE_DEPLOYMENT_HARDENING.md`](./PRIVATE_DEPLOYMENT_HARDENING.md).
+
+```mermaid
+flowchart LR
+    Agent["Agent (Restricted Network)"] -->|"X-TwinBox-Identity-Token\n+ Idempotency Key"| Guard["twinbox guard --profile production --offline"]
+    Guard -->|"HMAC-SHA256 Verify"| Policy["Fail-Closed Policy Engine\n(default_action: deny)"]
+    Policy -->|"BEGIN IMMEDIATE"| Budget[("SQLite budget_ledger\n(Restart & Concurrency Safe)")]
+    Guard -->|"Egress Allowlist +\nGuard-Only Upstream Auth"| Upstream["Approved Internal MCP Server"]
+    Guard -.->|"Opt-In 0600 Allowlist"| Shadow["Minimized shadow.jsonl"]
 ```
 
 ---
 
 ## 4. Verification & Edge Cases
 
-All unit tests, builds, cross-edition black-box conformance tests, example scenarios, dependency audits, and headless browser UI checks were verified at 100% pass rate with **0 TS <-> Go parity discrepancies**:
+All unit tests, security hardening regression suites, builds, cross-edition black-box conformance tests, example scenarios, dependency audits, and headless browser UI checks were verified at 100% pass rate with **0 TS <-> Go parity discrepancies**:
 
 ### Automated Test & Conformance Results
 
 | Suite | Target / Runtime | Result | Key Metrics |
 |---|---|---|---|
-| TypeScript Unit Tests (`npm test`) | `packages/ts-{core,cli,sdk}` (`vitest@5.1.2`) | **16/16 PASSED** (6/6 files) | `1.55s` total |
+| TypeScript Unit & Hardening Tests (`npm test`) | `packages/ts-{core,cli,sdk}` (`vitest@5.1.2`) | **22/22 PASSED** (7/7 files) | Includes `security-hardening.test.ts` (all 5 Gates A/B pillars) |
 | Web Studio Production Build | `web-studio/` (`react@19.3.1`, `vite@8.4.0`, incl. `ArenaView.tsx`) | **0 TS/Vite Errors** | Embedded into Go binary via `//go:embed` |
-| Go Unit Tests (`CGO_ENABLED=0 go test ./...`) | `go/internal/*` (`go1.27.4 darwin/arm64`) | **100% PASSED** | Pure Go, zero CGO; `go/bin/twinbox` arm64 static binary |
-| Black-Box Conformance (`--target=ts`) | Edition 1 (`runtime=node`, `edition=ts-node`) | **19/19 PASSED** | `snapshot=1ms`, `reset=1ms`, Shadow Recorder & Incident Seeder PASS (`689ms`) |
-| Black-Box Conformance (`--target=go`) | Edition 3 (`runtime=go`, `edition=go-binary`) | **19/19 PASSED** | `snapshot=7ms`, `reset=4ms`, Shadow Recorder & Incident Seeder PASS (`344ms`) |
-| Cross-Edition Parity Check (`--target=both`) | TS vs Go side-by-side | **100% MATCH** | **0 discrepancies** across all 19 checks |
+| Go Unit & Hardening Tests (`CGO_ENABLED=0 go test ./...`) | `go/internal/*` (`go1.27.4 darwin/arm64`) | **11/11 Packages PASSED** | Pure Go, zero CGO; includes `policy`, `cert`, `shadow`, `guard` hardening tests |
+| Black-Box Conformance (`--target=ts`) | Edition 1 (`runtime=node`, `edition=ts-node`) | **22/22 PASSED** | `snapshot=1ms`, `reset=2ms`; Gates A/B/C checks #20–#22 PASS |
+| Black-Box Conformance (`--target=go`) | Edition 3 (`runtime=go`, `edition=go-binary`) | **22/22 PASSED** | `snapshot=5ms`, `reset=5ms`; Gates A/B/C checks #20–#22 PASS |
+| Cross-Edition Parity Check (`--target=both`) | TS vs Go side-by-side | **100% MATCH** | **0 discrepancies** across all 22 checks |
 | Live TwinBox Cloud E2E (`e2e-wrangler.mjs`) | Cloudflare Workers + D1 + SQLite DOs + TS/Go CLIs | **12/12 PASSED** | All 5 Enterprise Twins (`1ms` reset), 3-way Ed25519 interop, Air-Gapped Frontier license |
 | Security & Dependency Audit (`npm audit`) | OSS root + `web-studio` + Cloud root + `dashboard` | **0 Vulnerabilities** | `ws@8.23.1` override cleared Dependabot alert #1 |
 

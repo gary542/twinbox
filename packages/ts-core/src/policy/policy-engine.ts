@@ -1,15 +1,27 @@
 import YAML from "yaml";
 import { matchesTargetList } from "../chaos/chaos-engine.js";
 import type {
+  BudgetCheckItem,
+  DurableBudgetStore,
   PolicyAction,
   PolicyBudgetConfig,
   PolicyBudgetStatus,
   PolicyConfig,
+  PolicyEngineOptions,
   PolicyEvalInput,
   PolicyEvalResult,
+  PolicyProfile,
   PolicyRule,
   PolicySeverity,
 } from "../types.js";
+
+const VALID_ACTIONS = new Set<string>(["allow", "deny", "require_approval", "warn"]);
+
+export function resolvePolicyProfile(explicit?: PolicyProfile): PolicyProfile {
+  if (explicit === "production" || explicit === "dev") return explicit;
+  const env = (process.env.TWINBOX_PROFILE ?? "").trim().toLowerCase();
+  return env === "production" || env === "prod" ? "production" : "dev";
+}
 
 const ACTION_PRECEDENCE: Record<PolicyAction, number> = {
   allow: 0,
@@ -268,6 +280,7 @@ function normalizeBudget(raw?: PolicyBudgetConfig): PolicyBudgetConfig | undefin
     max_total: maxTotal,
     window_seconds: Number.isFinite(windowSec) && windowSec > 0 ? windowSec : 0,
     scope,
+    release_on_upstream_error: Boolean(raw.release_on_upstream_error),
   };
 }
 
@@ -325,9 +338,15 @@ export function detectCovertChannel(text: string): { detected: boolean; kind?: s
 export class PolicyEngine {
   private config: PolicyConfig;
   private rawYaml: string;
+  private readonly profile: PolicyProfile;
+  private budgetStore?: DurableBudgetStore;
   private budgetLedger = new Map<string, BudgetLedgerEntry[]>();
+  private seenRequestIds = new Map<string, Set<string>>();
 
-  constructor(initial?: PolicyConfig | string) {
+  constructor(initial?: PolicyConfig | string, options?: PolicyEngineOptions) {
+    this.profile = resolvePolicyProfile(options?.profile);
+    this.budgetStore = options?.budgetStore;
+
     if (typeof initial === "string") {
       this.rawYaml = initial;
       this.config = this.parseYaml(initial);
@@ -335,9 +354,40 @@ export class PolicyEngine {
       this.config = this.normalizeConfig(initial);
       this.rawYaml = initial.yaml ?? YAML.stringify(this.stripYamlField(this.config));
     } else {
+      if (this.profile === "production") {
+        throw new Error(
+          "TwinBox production profile requires an explicit policy file or YAML (fail-closed: refusing to start with missing policy)",
+        );
+      }
       this.config = { version: "1", name: "default", default_action: "allow", rules: [] };
       this.rawYaml = YAML.stringify(this.stripYamlField(this.config));
     }
+  }
+
+  public getProfile(): PolicyProfile {
+    return this.profile;
+  }
+
+  public setBudgetStore(store: DurableBudgetStore | undefined): void {
+    this.budgetStore = store;
+  }
+
+  public rollbackBudgetRequest(requestId: string): number {
+    if (!requestId) return 0;
+    if (this.budgetStore) {
+      return this.budgetStore.rollbackBudgetRequest(requestId);
+    }
+    return 0;
+  }
+
+  public shouldReleaseBudgetOnUpstreamError(toolOrRoute: string): boolean {
+    for (const r of this.config.rules) {
+      if (r.enabled === false || !r.budget) continue;
+      if (r.budget.release_on_upstream_error && matchesTargetList(r.tool_or_route, [toolOrRoute])) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private stripYamlField(cfg: PolicyConfig): Omit<PolicyConfig, "yaml" | "budgets"> {
@@ -346,19 +396,80 @@ export class PolicyEngine {
   }
 
   private normalizeConfig(raw: Partial<PolicyConfig>): PolicyConfig {
-    return {
-      version: String(raw.version ?? "1"),
-      name: raw.name ?? "default",
-      description: raw.description,
-      default_action: raw.default_action ?? "allow",
-      rules: Array.isArray(raw.rules)
-        ? raw.rules.map((r, idx) => ({
+    const strict = this.profile === "production";
+    const fallbackDefault: PolicyAction = strict ? "deny" : "allow";
+
+    let defaultAction: PolicyAction = fallbackDefault;
+    if (raw.default_action !== undefined && String(raw.default_action).trim() !== "") {
+      const candidate = String(raw.default_action).trim();
+      if (!VALID_ACTIONS.has(candidate)) {
+        if (strict) {
+          throw new Error(
+            `Invalid policy default_action "${candidate}" in production profile (allowed: allow, deny, require_approval, warn)`,
+          );
+        }
+        defaultAction = "deny";
+      } else {
+        defaultAction = candidate as PolicyAction;
+      }
+    }
+
+    if (strict && raw.rules !== undefined && !Array.isArray(raw.rules)) {
+      throw new Error("Invalid policy: 'rules' must be a YAML list in production profile");
+    }
+
+    const rules: PolicyRule[] = Array.isArray(raw.rules)
+      ? raw.rules.map((r, idx) => {
+          if (!r || typeof r !== "object") {
+            throw new Error(`Invalid policy rule at index ${idx}: expected object`);
+          }
+          const rawAction = r.action !== undefined ? String(r.action).trim() : "";
+          let action: PolicyAction;
+          if (!rawAction) {
+            if (strict) {
+              throw new Error(`Policy rule "${r.id || idx + 1}" missing required 'action' in production profile`);
+            }
+            action = "allow";
+          } else if (!VALID_ACTIONS.has(rawAction)) {
+            if (strict) {
+              throw new Error(
+                `Invalid action "${rawAction}" on policy rule "${r.id || idx + 1}" in production profile`,
+              );
+            }
+            action = "deny";
+          } else {
+            action = rawAction as PolicyAction;
+          }
+
+          if (strict && r.payload_regex && r.payload_regex.trim().length > 0) {
+            try {
+              new RegExp(r.payload_regex);
+            } catch (err) {
+              throw new Error(
+                `Invalid payload_regex on rule "${r.id || idx + 1}": ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          }
+
+          if (strict && r.when && r.when.trim().length > 0) {
+            // Validate tokenizer syntax upfront so malformed predicates never fail open
+            tokenize(r.when);
+          }
+
+          if (strict && r.budget !== undefined) {
+            const maxT = Number(r.budget?.max_total);
+            if (!r.budget || typeof r.budget !== "object" || !Number.isFinite(maxT) || maxT < 0) {
+              throw new Error(`Invalid budget configuration on rule "${r.id || idx + 1}"`);
+            }
+          }
+
+          return {
             id: r.id || `rule-${idx + 1}`,
             description: r.description,
             enabled: r.enabled !== false,
             tool_or_route: r.tool_or_route || "*",
-            action: r.action || "allow",
-            severity: r.severity ?? (r.action === "deny" ? "critical" : "warning"),
+            action,
+            severity: r.severity ?? (action === "deny" ? "critical" : "warning"),
             when: r.when,
             payload_regex: r.payload_regex,
             agent_role: r.agent_role,
@@ -367,20 +478,47 @@ export class PolicyEngine {
             detect_covert_channel: Boolean(r.detect_covert_channel),
             budget: normalizeBudget(r.budget),
             message: r.message ?? `Matched policy rule ${r.id || idx + 1}`,
-          }))
-        : [],
+          };
+        })
+      : [];
+
+    return {
+      version: String(raw.version ?? "1"),
+      name: raw.name ?? "default",
+      description: raw.description,
+      default_action: defaultAction,
+      rules,
     };
   }
 
   private parseYaml(yamlText: string): PolicyConfig {
-    const parsed = YAML.parse(yamlText);
-    if (!parsed || typeof parsed !== "object") {
+    if (!yamlText || !yamlText.trim()) {
+      if (this.profile === "production") {
+        throw new Error("Empty policy YAML rejected in production profile (fail-closed)");
+      }
+      return { version: "1", name: "default", default_action: "allow", rules: [] };
+    }
+    let parsed: unknown;
+    try {
+      parsed = YAML.parse(yamlText);
+    } catch (err) {
+      throw new Error(
+        `Malformed policy YAML: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      if (this.profile === "production") {
+        throw new Error("Policy YAML must parse to a YAML mapping object in production profile");
+      }
       return { version: "1", name: "default", default_action: "allow", rules: [] };
     }
     return this.normalizeConfig(parsed as Partial<PolicyConfig>);
   }
 
   private pruneAndSum(ruleId: string, windowSeconds: number, nowMs: number): { used: number; callCount: number } {
+    if (this.budgetStore) {
+      return this.budgetStore.getBudgetUsage(ruleId, windowSeconds, nowMs);
+    }
     const entries = this.budgetLedger.get(ruleId);
     if (!entries || entries.length === 0) return { used: 0, callCount: 0 };
     const filtered =
@@ -397,6 +535,10 @@ export class PolicyEngine {
 
   public resetBudgets(): void {
     this.budgetLedger.clear();
+    this.seenRequestIds.clear();
+    if (this.budgetStore) {
+      this.budgetStore.resetBudgets();
+    }
   }
 
   public getBudgetStatuses(nowMs = Date.now()): PolicyBudgetStatus[] {
@@ -440,7 +582,7 @@ export class PolicyEngine {
   public setFromYaml(yamlText: string): PolicyConfig {
     this.config = this.parseYaml(yamlText);
     this.rawYaml = yamlText;
-    this.budgetLedger.clear();
+    this.resetBudgets();
     return this.getConfig();
   }
 
@@ -450,7 +592,7 @@ export class PolicyEngine {
     }
     this.config = this.normalizeConfig(config);
     this.rawYaml = config.yaml ?? YAML.stringify(this.stripYamlField(this.config));
-    this.budgetLedger.clear();
+    this.resetBudgets();
     return this.getConfig();
   }
 
@@ -504,8 +646,13 @@ export class PolicyEngine {
       budget?: PolicyEvalResult["budget"];
     }> = [];
 
-    // Track budget rules that matched target/when/regex so we commit spend only if overall call is allowed
-    const pendingBudgetCommits: Array<{ ledgerKey: string; delta: number }> = [];
+    // Collect budget rules that matched non-budget predicates so we atomically check & reserve
+    // only after verifying no static rule already blocks the call.
+    const budgetCandidates: Array<{
+      rule: PolicyRule;
+      scope: string;
+      item: BudgetCheckItem;
+    }> = [];
 
     for (const rule of this.config.rules) {
       if (rule.enabled === false) continue;
@@ -532,7 +679,17 @@ export class PolicyEngine {
         let passedWhen = false;
         try {
           passedWhen = evaluateSafeExpression(rule.when, exprContext);
-        } catch {
+        } catch (err) {
+          if (this.profile === "production") {
+            return {
+              decision: "deny",
+              allowed: false,
+              ruleId: "policy_eval_error",
+              severity: "critical",
+              message: `Fail-closed: error evaluating 'when' on rule "${rule.id}": ${err instanceof Error ? err.message : String(err)}`,
+              matchedRules: [],
+            };
+          }
           passedWhen = false;
         }
         if (!passedWhen) continue;
@@ -543,7 +700,17 @@ export class PolicyEngine {
         try {
           const re = new RegExp(rule.payload_regex);
           regexMatched = re.test(serializedPayload);
-        } catch {
+        } catch (err) {
+          if (this.profile === "production") {
+            return {
+              decision: "deny",
+              allowed: false,
+              ruleId: "policy_eval_error",
+              severity: "critical",
+              message: `Fail-closed: invalid payload_regex on rule "${rule.id}": ${err instanceof Error ? err.message : String(err)}`,
+              matchedRules: [],
+            };
+          }
           regexMatched = false;
         }
         if (!regexMatched) continue;
@@ -563,29 +730,16 @@ export class PolicyEngine {
             : scope === "agent"
               ? `${rule.id}::ag::${agentId}`
               : rule.id;
-        const { used } = this.pruneAndSum(ledgerKey, win, nowMs);
-        const projected = used + delta;
-        pendingBudgetCommits.push({ ledgerKey, delta });
-        if (projected <= rule.budget.max_total) {
-          continue;
-        }
-        const budgetInfo: NonNullable<PolicyEvalResult["budget"]> = {
-          ruleId: rule.id,
-          field: rule.budget.field ?? "calls",
-          used,
-          projected,
-          maxTotal: rule.budget.max_total,
-          remaining: Math.max(0, rule.budget.max_total - used),
-          windowSeconds: win,
-        };
-        matched.push({
-          id: rule.id,
-          action: rule.action,
-          severity: rule.severity ?? (rule.action === "deny" ? "critical" : "warning"),
-          message:
-            rule.message ??
-            `Cumulative budget cap exceeded for ${rule.id} (${scope}): ${projected} > ${rule.budget.max_total}`,
-          budget: budgetInfo,
+        budgetCandidates.push({
+          rule,
+          scope,
+          item: {
+            ruleId: rule.id,
+            ledgerKey,
+            delta,
+            maxTotal: rule.budget.max_total,
+            windowSeconds: win,
+          },
         });
         continue;
       }
@@ -598,22 +752,127 @@ export class PolicyEngine {
       });
     }
 
-    if (matched.length === 0) {
-      const def = this.config.default_action ?? "allow";
-      const allowed = def === "allow" || def === "warn";
-      if (allowed && !input.dryRun && pendingBudgetCommits.length > 0) {
-        for (const c of pendingBudgetCommits) {
-          const list = this.budgetLedger.get(c.ledgerKey) ?? [];
-          list.push({ ts: nowMs, amount: c.delta });
-          this.budgetLedger.set(c.ledgerKey, list);
+    // Determine provisional static outcome before touching budget ledger
+    let staticWinner: (typeof matched)[number] | undefined;
+    for (const m of matched) {
+      if (!staticWinner || ACTION_PRECEDENCE[m.action] > ACTION_PRECEDENCE[staticWinner.action]) {
+        staticWinner = m;
+      }
+    }
+    const defaultAction = this.config.default_action ?? (this.profile === "production" ? "deny" : "allow");
+    const provisionalDecision: PolicyAction = staticWinner ? staticWinner.action : defaultAction;
+    const provisionallyAllowed = provisionalDecision === "allow" || provisionalDecision === "warn";
+
+    // Atomically check & reserve budgets ONLY when the call is not already blocked by a static/default rule
+    if (provisionallyAllowed && budgetCandidates.length > 0) {
+      if (this.budgetStore) {
+        try {
+          const reserveRes = this.budgetStore.tryReserveBudgets(
+            budgetCandidates.map((b) => b.item),
+            nowMs,
+            input.requestId,
+            Boolean(input.dryRun),
+          );
+          if (!reserveRes.allowed && reserveRes.exceeded) {
+            const ex = reserveRes.exceeded;
+            const cand = budgetCandidates.find((b) => b.rule.id === ex.ruleId) ?? budgetCandidates[0];
+            matched.push({
+              id: cand.rule.id,
+              action: cand.rule.action,
+              severity: cand.rule.severity ?? (cand.rule.action === "deny" ? "critical" : "warning"),
+              message:
+                cand.rule.message ??
+                `Cumulative budget cap exceeded for ${cand.rule.id} (${cand.scope}): ${ex.projected} > ${ex.maxTotal}`,
+              budget: {
+                ruleId: cand.rule.id,
+                field: cand.rule.budget?.field ?? "calls",
+                used: ex.used,
+                projected: ex.projected,
+                maxTotal: ex.maxTotal,
+                remaining: ex.remaining,
+                windowSeconds: ex.windowSeconds,
+              },
+            });
+          }
+        } catch (err) {
+          return {
+            decision: "deny",
+            allowed: false,
+            ruleId: "budget_store_error",
+            severity: "critical",
+            message: `Fail-closed: durable budget ledger error: ${err instanceof Error ? err.message : String(err)}`,
+            matchedRules: [],
+          };
+        }
+      } else {
+        // In-memory ledger path (with idempotency deduplication when requestId provided)
+        const reqId = (input.requestId ?? "").trim();
+        let allDedup = false;
+        if (reqId) {
+          allDedup = budgetCandidates.every((c) => this.seenRequestIds.get(c.item.ledgerKey)?.has(reqId));
+        }
+        if (!allDedup) {
+          let exceededCand: (typeof budgetCandidates)[number] | undefined;
+          let exceededUsed = 0;
+          for (const c of budgetCandidates) {
+            const { used } = this.pruneAndSum(c.item.ledgerKey, c.item.windowSeconds, nowMs);
+            if (used + c.item.delta > c.item.maxTotal) {
+              exceededCand = c;
+              exceededUsed = used;
+              break;
+            }
+          }
+          if (exceededCand) {
+            const projected = exceededUsed + exceededCand.item.delta;
+            matched.push({
+              id: exceededCand.rule.id,
+              action: exceededCand.rule.action,
+              severity: exceededCand.rule.severity ?? (exceededCand.rule.action === "deny" ? "critical" : "warning"),
+              message:
+                exceededCand.rule.message ??
+                `Cumulative budget cap exceeded for ${exceededCand.rule.id} (${exceededCand.scope}): ${projected} > ${exceededCand.item.maxTotal}`,
+              budget: {
+                ruleId: exceededCand.rule.id,
+                field: exceededCand.rule.budget?.field ?? "calls",
+                used: exceededUsed,
+                projected,
+                maxTotal: exceededCand.item.maxTotal,
+                remaining: Math.max(0, exceededCand.item.maxTotal - exceededUsed),
+                windowSeconds: exceededCand.item.windowSeconds,
+              },
+            });
+          } else if (!input.dryRun) {
+            for (const c of budgetCandidates) {
+              const list = this.budgetLedger.get(c.item.ledgerKey) ?? [];
+              list.push({ ts: nowMs, amount: c.item.delta });
+              this.budgetLedger.set(c.item.ledgerKey, list);
+              if (reqId) {
+                let s = this.seenRequestIds.get(c.item.ledgerKey);
+                if (!s) {
+                  s = new Set<string>();
+                  this.seenRequestIds.set(c.item.ledgerKey, s);
+                }
+                s.add(reqId);
+              }
+            }
+          }
         }
       }
+    }
+
+    if (matched.length === 0) {
+      const allowed = defaultAction === "allow" || defaultAction === "warn";
       return {
-        decision: def,
+        decision: defaultAction,
         allowed,
-        ruleId: "",
-        severity: "info",
-        message: def === "allow" ? "Allowed by default policy." : `Default action: ${def}`,
+        ruleId: defaultAction === "deny" ? "default_deny" : "",
+        severity: defaultAction === "deny" ? "critical" : "info",
+        message:
+          defaultAction === "allow"
+            ? "Allowed by default policy."
+            : defaultAction === "deny"
+              ? "Denied by default_action: deny (production fail-closed policy)."
+              : `Default action: ${defaultAction}`,
         matchedRules: [],
       };
     }
@@ -627,13 +886,6 @@ export class PolicyEngine {
     }
 
     const allowed = winner.action === "allow" || winner.action === "warn";
-    if (allowed && !input.dryRun && pendingBudgetCommits.length > 0) {
-      for (const c of pendingBudgetCommits) {
-        const list = this.budgetLedger.get(c.ledgerKey) ?? [];
-        list.push({ ts: nowMs, amount: c.delta });
-        this.budgetLedger.set(c.ledgerKey, list);
-      }
-    }
 
     return {
       decision: winner.action,

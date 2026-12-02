@@ -104,12 +104,15 @@ func New(opts Options) (*Server, error) {
 		}
 	}
 
+	polEng := policy.NewEngine(polDoc)
+	polEng.SetBudgetStore(st)
+
 	return &Server{
 		Store:     st,
 		Registry:  reg,
 		Twins:     eng,
 		Chaos:     chaos.NewEngine(chaosCfg),
-		Policy:    policy.NewEngine(polDoc),
+		Policy:    polEng,
 		Cloud:     cloud.NewAdapter(opts.DataDir),
 		Events:    NewEventHub(),
 		approvals: make(map[string]*Approval),
