@@ -26,6 +26,7 @@ import (
 	"github.com/twinbox-dev/twinbox/internal/redteam"
 	"github.com/twinbox-dev/twinbox/internal/runner"
 	"github.com/twinbox-dev/twinbox/internal/server"
+	"github.com/twinbox-dev/twinbox/internal/shadow"
 	"github.com/twinbox-dev/twinbox/internal/storage"
 	"github.com/twinbox-dev/twinbox/internal/twins"
 	"github.com/twinbox-dev/twinbox/internal/version"
@@ -64,6 +65,7 @@ func main() {
 		newAuditChainCmd(),
 		newLicenseCmd(),
 		newArenaCmd(),
+		newImportShadowCmd(),
 	)
 
 	if err := rootCmd.Execute(); err != nil {
@@ -399,6 +401,7 @@ func newGuardCmd() *cobra.Command {
 	var stdio bool
 	var dataDir string
 	var studioURL string
+	var recordShadow string
 
 	cmd := &cobra.Command{
 		Use:   "guard",
@@ -408,12 +411,13 @@ func newGuardCmd() *cobra.Command {
 				return fmt.Errorf("--upstream is required")
 			}
 			proxy, err := guard.NewProxy(guard.Options{
-				PolicyPath: policyPath,
-				Upstream:   upstream,
-				Port:       port,
-				Stdio:      stdio,
-				DataDir:    dataDir,
-				StudioURL:  studioURL,
+				PolicyPath:       policyPath,
+				Upstream:         upstream,
+				Port:             port,
+				Stdio:            stdio,
+				DataDir:          dataDir,
+				StudioURL:        studioURL,
+				RecordShadowPath: recordShadow,
 			})
 			if err != nil {
 				return err
@@ -436,6 +440,7 @@ func newGuardCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&stdio, "stdio", false, "Run guard proxy over stdio JSON-RPC")
 	cmd.Flags().StringVar(&dataDir, "data-dir", defaultDataDir(), "TwinBox data directory")
 	cmd.Flags().StringVar(&studioURL, "studio-url", "", "Optional TwinBox Studio URL")
+	cmd.Flags().StringVar(&recordShadow, "record-shadow", "", "Record PII-scrubbed, pseudonymized shadow traffic to JSONL")
 	return cmd
 }
 
@@ -1154,5 +1159,48 @@ func newArenaCmd() *cobra.Command {
 	cmd.Flags().IntVar(&k, "k", 0, "k value for pass^k reliability consistency metric")
 	cmd.Flags().StringVarP(&outPath, "out", "o", "", "Optional JSON scorecard output path")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Print full JSON Arena report")
+	return cmd
+}
+
+func newImportShadowCmd() *cobra.Command {
+	var outPath, name, policyPath string
+	var includeDenied bool
+	cmd := &cobra.Command{
+		Use:   "import-shadow <jsonlFile>",
+		Short: "Convert a recorded production shadow JSONL log into a PII-free, runnable TwinBox scenario.yaml",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			res, err := shadow.ImportToScenario(args[0], shadow.ImportOptions{
+				Name:          name,
+				PolicyPath:    policyPath,
+				IncludeDenied: includeDenied,
+			})
+			if err != nil {
+				return err
+			}
+			absOut, _ := filepath.Abs(outPath)
+			if err := os.MkdirAll(filepath.Dir(absOut), 0o755); err != nil {
+				return err
+			}
+			if err := os.WriteFile(absOut, []byte(res.YAML), 0o644); err != nil {
+				return err
+			}
+			b, _ := json.MarshalIndent(map[string]any{
+				"ok":              true,
+				"scenarioName":    res.ScenarioName,
+				"recordsRead":     res.RecordsRead,
+				"stepsGenerated":  res.StepsGenerated,
+				"totalRedactions": res.TotalRedactions,
+				"totalPseudonyms": res.TotalPseudonyms,
+				"outPath":         absOut,
+			}, "", "  ")
+			fmt.Println(string(b))
+			return nil
+		},
+	}
+	cmd.Flags().StringVarP(&outPath, "out", "o", "shadow-repro.yaml", "Output scenario YAML path")
+	cmd.Flags().StringVar(&name, "name", "", "Optional scenario name")
+	cmd.Flags().StringVar(&policyPath, "policy", "", "Optional policy YAML path to attach")
+	cmd.Flags().BoolVar(&includeDenied, "include-denied", false, "Include policy-denied shadow calls in replay steps")
 	return cmd
 }

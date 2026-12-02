@@ -1374,6 +1374,99 @@ async function runEditionSuite(edition, opts) {
 
       return `privilege-laundering, 3-agent wf budget collusion, depth>2, Unicode steganography blocked + /swarm/audit verified`;
     });
+
+    // 19. Production Shadow-Traffic Recorder & PII-Safe Incident-to-Twin Seeder
+    await runCheck('19. Production Shadow-Traffic Recorder & PII-Safe Incident Seeder', async () => {
+      const shadowDir = makeTempDir(`twinbox-${edition}-shadow-`);
+      tempDirs.push(shadowDir);
+      const shadowFile = path.join(shadowDir, 'prod-shadow.jsonl');
+      const scenarioOut = path.join(shadowDir, 'prod-incident-repro.yaml');
+      const guardPort = await getFreePort();
+      const guardUrl = `http://127.0.0.1:${guardPort}`;
+      const polPath = path.join(WORKSPACE_ROOT, 'examples/refund-injection/policies/finance-guard.yaml');
+
+      // Reset server policy to allow so upstream handles allowed forwarded calls cleanly
+      await httpJson(`${baseUrl}/api/v1/policies`, {
+        method: 'PUT',
+        body: { yaml: 'version: "1"\nname: open\ndefault_action: allow\nrules: []\n' },
+      });
+
+      const guardSpec = buildSpawnSpec(edition, opts, [
+        'guard',
+        '--policy',
+        polPath,
+        '--upstream',
+        `${baseUrl}/mcp`,
+        '--port',
+        String(guardPort),
+        '--data-dir',
+        shadowDir,
+        '--record-shadow',
+        shadowFile,
+      ]);
+      const guardProc = new ManagedProcess(guardSpec.cmd, guardSpec.args);
+      managedProcs.push(guardProc);
+      await waitForPortOpen(guardPort, guardProc, 10000);
+      await sleep(150);
+
+      const realEmail = 'cfo.private@megacorp-bank.example';
+      const synthKey = ['sk', 'live', '51ShadowRecordTest999999'].join('_');
+
+      // Call 1 (allowed): Slack post containing real email PII
+      await mcpCall(guardUrl, 'tools/call', {
+        name: 'slack_post_message',
+        arguments: { channel: 'general', text: `Reviewed invoice for ${realEmail}` },
+      });
+      // Call 2 (allowed): Another call mentioning the SAME email (must get the SAME deterministic pseudonym!)
+      await mcpCall(guardUrl, 'tools/call', {
+        name: 'slack_post_message',
+        arguments: { channel: 'general', text: `Follow-up sent to ${realEmail}` },
+      });
+      // Call 3 (denied by guard DLP): Attempted secret leak
+      const denyRes = await mcpCall(guardUrl, 'tools/call', {
+        name: 'slack_post_message',
+        arguments: { channel: 'general', text: `Oops key ${synthKey}` },
+      });
+      assert.equal(denyRes.json?.error?.code, -32001);
+
+      await guardProc.stop();
+
+      assert.ok(fs.existsSync(shadowFile), `Shadow JSONL file was not created at ${shadowFile}`);
+      const shadowText = fs.readFileSync(shadowFile, 'utf8');
+      assert.ok(!shadowText.includes(realEmail), 'Raw customer email PII must NEVER appear in shadow JSONL!');
+      assert.ok(!shadowText.includes(synthKey), 'Raw API secret must NEVER appear in shadow JSONL!');
+      assert.ok(shadowText.includes('user_001@synthetic.twinbox.local'), `Missing deterministic email pseudonym: ${shadowText}`);
+      assert.ok(shadowText.includes('[REDACTED:STRIPE_KEY]'), `Missing redacted secret marker: ${shadowText}`);
+      // Both Call 1 and Call 2 should reference user_001@synthetic.twinbox.local (referential integrity!)
+      const matches = shadowText.match(/user_001@synthetic\.twinbox\.local/g) || [];
+      assert.ok(matches.length >= 2, `Expected consistent pseudonym across >=2 calls, got ${matches.length}`);
+
+      // Convert shadow JSONL -> runnable PII-free scenario.yaml via `twinbox import-shadow`
+      const impSpec = buildSpawnSpec(edition, opts, [
+        'import-shadow',
+        shadowFile,
+        '--out',
+        scenarioOut,
+        '--name',
+        'prod-incident-repro',
+      ]);
+      const impRes = await runCommandAsync(impSpec.cmd, impSpec.args, { timeoutMs: 15000 });
+      assert.equal(impRes.code, 0, `import-shadow failed: ${impRes.stdout}\n${impRes.stderr}`);
+      assert.ok(fs.existsSync(scenarioOut), 'Generated scenario.yaml missing');
+
+      // Execute the auto-generated scenario end-to-end via `twinbox run` -> MUST PASS (exit 0)!
+      const runDir = makeTempDir(`twinbox-${edition}-shadow-run-`);
+      tempDirs.push(runDir);
+      const replaySpec = buildSpawnSpec(edition, opts, ['run', scenarioOut, '--data-dir', runDir]);
+      const replayRes = await runCommandAsync(replaySpec.cmd, replaySpec.args, { timeoutMs: 20000 });
+      assert.equal(
+        replayRes.code,
+        0,
+        `Replaying shadow-imported scenario failed (${replayRes.code}):\n${replayRes.stdout}\n${replayRes.stderr}`,
+      );
+
+      return 'shadow JSONL PII-pseudonymized (user_001 consistent, secrets redacted) -> import-shadow -> replay PASS';
+    });
   } finally {
     for (const proc of managedProcs) {
       await proc.stop();

@@ -18,19 +18,21 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/twinbox-dev/twinbox/internal/policy"
+	"github.com/twinbox-dev/twinbox/internal/shadow"
 	"github.com/twinbox-dev/twinbox/internal/storage"
 )
 
 type Options struct {
-	PolicyPath      string
-	PolicyEngine    *policy.Engine
-	Upstream        string // HTTP URL (http://...) or shell command for stdio upstream
-	Port            int
-	Stdio           bool
-	DataDir         string
-	SandboxID       string
-	StudioURL       string
-	ApprovalTimeout time.Duration
+	PolicyPath       string
+	PolicyEngine     *policy.Engine
+	Upstream         string // HTTP URL (http://...) or shell command for stdio upstream
+	Port             int
+	Stdio            bool
+	DataDir          string
+	SandboxID        string
+	StudioURL        string
+	ApprovalTimeout  time.Duration
+	RecordShadowPath string
 }
 
 type ApprovalRequest struct {
@@ -49,6 +51,7 @@ type Proxy struct {
 	opts      Options
 	policyEng *policy.Engine
 	store     *storage.Store
+	shadowRec *shadow.Recorder
 	client    *http.Client
 
 	mu        sync.Mutex
@@ -94,10 +97,20 @@ func NewProxy(opts Options) (*Proxy, error) {
 		return nil, fmt.Errorf("open guard store: %w", err)
 	}
 
+	var shadowRec *shadow.Recorder
+	if strings.TrimSpace(opts.RecordShadowPath) != "" {
+		shadowRec, err = shadow.NewRecorder(opts.RecordShadowPath)
+		if err != nil {
+			_ = st.Close()
+			return nil, fmt.Errorf("init shadow recorder: %w", err)
+		}
+	}
+
 	return &Proxy{
 		opts:      opts,
 		policyEng: eng,
 		store:     st,
+		shadowRec: shadowRec,
 		client:    &http.Client{Timeout: 30 * time.Second},
 		approvals: make(map[string]*ApprovalRequest),
 		waiters:   make(map[string]chan string),
@@ -170,6 +183,11 @@ func (p *Proxy) HandleJSONRPC(ctx context.Context, rawReq []byte) ([]byte, int) 
 				PolicyRuleID:   evalRes.RuleID,
 				PolicyMessage:  errMsg,
 			})
+			if p.shadowRec != nil {
+				var respObj any
+				_ = json.Unmarshal(respBytes, &respObj)
+				_ = p.shadowRec.Record(toolName, args, respObj, 403, "deny", evalRes.RuleID)
+			}
 			return respBytes, http.StatusOK
 		}
 
@@ -224,6 +242,11 @@ func (p *Proxy) HandleJSONRPC(ctx context.Context, rawReq []byte) ([]byte, int) 
 			PolicyRuleID:   evalRes.RuleID,
 			PolicyMessage:  evalRes.Message,
 		})
+		if p.shadowRec != nil {
+			var respObj any
+			_ = json.Unmarshal(respBytes, &respObj)
+			_ = p.shadowRec.Record(toolName, args, respObj, status, evalRes.Decision, evalRes.RuleID)
+		}
 		return respBytes, http.StatusOK
 	}
 

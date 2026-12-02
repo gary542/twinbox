@@ -8,6 +8,7 @@ import { SqliteStore } from "../storage/sqlite-store.js";
 import { PolicyEngine } from "../policy/policy-engine.js";
 import { ApprovalQueue } from "../approvals/approval-queue.js";
 import { EventBus } from "../events/event-bus.js";
+import { ShadowRecorder } from "../shadow/shadow-recorder.js";
 import type { JsonRpcRequest, JsonRpcResponse } from "../mcp/mcp-handler.js";
 
 export interface McpGuardProxyOptions {
@@ -21,6 +22,7 @@ export interface McpGuardProxyOptions {
   sandboxId?: string;
   studioUrl?: string;
   approvalTimeoutMs?: number;
+  recordShadowPath?: string;
 }
 
 interface UpstreamTransport {
@@ -119,6 +121,7 @@ export class McpGuardProxy {
   private readonly upstream: UpstreamTransport;
   private readonly studioUrl?: string;
   private readonly approvalTimeoutMs: number;
+  private readonly shadowRecorder?: ShadowRecorder;
   private httpServer?: Server;
   public port = 0;
 
@@ -128,6 +131,9 @@ export class McpGuardProxy {
     this.approvals = new ApprovalQueue(this.events);
     this.studioUrl = options.studioUrl;
     this.approvalTimeoutMs = options.approvalTimeoutMs ?? 15_000;
+    if (options.recordShadowPath) {
+      this.shadowRecorder = new ShadowRecorder(options.recordShadowPath);
+    }
 
     if (options.policyYaml) {
       this.policy = new PolicyEngine(options.policyYaml);
@@ -264,6 +270,16 @@ export class McpGuardProxy {
       policy_rule_id: ruleId,
       policy_message: message,
     });
+    if (this.shadowRecorder) {
+      this.shadowRecorder.record({
+        tool: toolName,
+        arguments: args,
+        response,
+        statusCode,
+        policyDecision: decision,
+        policyRuleId: ruleId,
+      });
+    }
     this.events.emit("trace", trace, this.store.sandboxId);
 
     if (this.studioUrl) {

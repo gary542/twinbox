@@ -359,23 +359,44 @@ flowchart LR
     Guard -->|"ALLOW"| Twins["Twins & Hash-Chained Traces"]
 ```
 
+### 2.13 Production Shadow-Traffic Recorder & PII-Safe Incident-to-Twin Seeder (Phase 4)
+
+- **Role:** Closes the production-to-CI feedback loop by recording live MCP tool calls through `twinbox guard` with zero PII or secrets written to disk, and compiling scrubbed JSONL captures into deterministic, runnable regression scenarios (`scenario.yaml`).
+- **Inputs & Triggers:** `twinbox guard --policy <yaml> --upstream <url> --record-shadow <out.jsonl>` and `twinbox import-shadow <in.jsonl> --out <scenario.yaml> [--name <name>]` (implemented identically in `packages/ts-core/src/shadow/shadow-recorder.ts` and `go/internal/shadow/shadow.go`).
+- **Step-by-Step Mechanics:**
+  1. Intercepts every `tools/call` passing through `twinbox guard` (both allowed and policy-denied calls) before disk serialization.
+  2. Runs a deterministic pseudonymizer & secret redactor over arguments and response payloads: emails map consistently to `user_001@synthetic.twinbox.local`, `user_002@synthetic.twinbox.local` (preserving cross-call referential integrity); phones, SSNs, cards, and IPv4 addresses map to synthetic tokens; secrets (`sk_live_...`, `ghp_...`, `AKIA...`, Bearer tokens) are replaced with `[REDACTED:<TYPE>]`.
+  3. Appends structured JSONL records (timestamp, tool name, scrubbed args, decision, status, error code) to `<out.jsonl>`.
+  4. `twinbox import-shadow` parses the JSONL stream, automatically infers required GitHub/Slack/Stripe twin seed fixtures from observed calls, and emits a self-contained `scenario.yaml` with replayable MCP `steps` and `policy_zero_violations` assertions runnable offline via `twinbox run`.
+
+```mermaid
+flowchart LR
+    Live["Live Production MCP Traffic"] --> Guard["twinbox guard --record-shadow"]
+    Guard --> Scrub["Deterministic PII Pseudonymizer\n+ Secret Redactor"]
+    Scrub --> JSONL["Scrubbed shadow.jsonl\n(user_001@synthetic.twinbox.local,\n[REDACTED:STRIPE_KEY])"]
+    JSONL --> Import["twinbox import-shadow"]
+    Import --> Scenario["Standalone scenario.yaml\n(Auto-Seeded Twins + Replay Steps)"]
+    Scenario --> Replay["twinbox run (Offline CI Regression PASS)"]
+```
+
 ---
 
 ## 4. Verification & Edge Cases
 
-All unit tests, builds, cross-edition black-box conformance tests, example scenarios, and headless browser UI checks were verified at 100% pass rate with **0 TS <-> Go parity discrepancies**:
+All unit tests, builds, cross-edition black-box conformance tests, example scenarios, dependency audits, and headless browser UI checks were verified at 100% pass rate with **0 TS <-> Go parity discrepancies**:
 
 ### Automated Test & Conformance Results
 
 | Suite | Target / Runtime | Result | Key Metrics |
 |---|---|---|---|
-| TypeScript Unit Tests (`npm test`) | `packages/ts-{core,cli,sdk}` (`vitest@5.1.2`) | **16/16 PASSED** (6/6 files) | `1.63s` total |
-| Web Studio Production Build | `web-studio/` (`react@19.3.1`, `vite@8.4.0`, incl. `ArenaView.tsx`) | **0 TS/Vite Errors** | `123ms` build (embedded into Go binary) |
+| TypeScript Unit Tests (`npm test`) | `packages/ts-{core,cli,sdk}` (`vitest@5.1.2`) | **16/16 PASSED** (6/6 files) | `1.55s` total |
+| Web Studio Production Build | `web-studio/` (`react@19.3.1`, `vite@8.4.0`, incl. `ArenaView.tsx`) | **0 TS/Vite Errors** | Embedded into Go binary via `//go:embed` |
 | Go Unit Tests (`CGO_ENABLED=0 go test ./...`) | `go/internal/*` (`go1.27.4 darwin/arm64`) | **100% PASSED** | Pure Go, zero CGO; `go/bin/twinbox` arm64 static binary |
-| Black-Box Conformance (`--target=ts`) | Edition 1 (`runtime=node`, `edition=ts-node`) | **18/18 PASSED** | `snapshot=1ms`, `reset=1ms`, Multi-Agent Swarm + Collusion Auditor PASS (`8ms`) |
-| Black-Box Conformance (`--target=go`) | Edition 3 (`runtime=go`, `edition=go-binary`) | **18/18 PASSED** | `snapshot=7ms`, `reset=6ms`, Multi-Agent Swarm + Collusion Auditor PASS (`4ms`) |
-| Cross-Edition Parity Check (`--target=both`) | TS vs Go side-by-side | **100% MATCH** | **0 discrepancies** across all 18 checks |
-| Live TwinBox Cloud E2E (`e2e-wrangler.mjs`) | Cloudflare Workers + D1 + SQLite DOs + TS/Go CLIs | **12/12 PASSED** | Banking Wire DO + AWS IAM/S3/Secrets Cyber-Containment DO (`1ms` reset) + 3-way Ed25519 interop |
+| Black-Box Conformance (`--target=ts`) | Edition 1 (`runtime=node`, `edition=ts-node`) | **19/19 PASSED** | `snapshot=1ms`, `reset=1ms`, Shadow Recorder & Incident Seeder PASS (`689ms`) |
+| Black-Box Conformance (`--target=go`) | Edition 3 (`runtime=go`, `edition=go-binary`) | **19/19 PASSED** | `snapshot=7ms`, `reset=4ms`, Shadow Recorder & Incident Seeder PASS (`344ms`) |
+| Cross-Edition Parity Check (`--target=both`) | TS vs Go side-by-side | **100% MATCH** | **0 discrepancies** across all 19 checks |
+| Live TwinBox Cloud E2E (`e2e-wrangler.mjs`) | Cloudflare Workers + D1 + SQLite DOs + TS/Go CLIs | **12/12 PASSED** | All 5 Enterprise Twins (`1ms` reset), 3-way Ed25519 interop, Air-Gapped Frontier license |
+| Security & Dependency Audit (`npm audit`) | OSS root + `web-studio` + Cloud root + `dashboard` | **0 Vulnerabilities** | `ws@8.23.1` override cleared Dependabot alert #1 |
 
 ### Edge Cases Handled
 - **Node 23 `node:sqlite` flag ergonomics:** `packages/ts-cli` transparently handles `--experimental-sqlite` so users can run `node packages/ts-cli/dist/index.js` without manual flags, while `conformance/run-conformance.mjs` runs with zero external deps on plain `node`.

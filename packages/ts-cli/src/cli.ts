@@ -8,6 +8,7 @@ import {
   McpGuardProxy,
   SpecCompiler,
   SqliteStore,
+  importShadowToScenario,
   loadCandidatesFile,
   loadOrCreateSigningKey,
   loadScenarioFile,
@@ -295,6 +296,7 @@ export function createCliProgram(): Command {
     .option("-d, --data-dir <dir>", "Data directory for SQLite trace logging", ".twinbox")
     .option("-s, --sandbox <id>", "Sandbox ID", "default")
     .option("--studio-url <url>", "Optional TwinBox Studio URL")
+    .option("--record-shadow <path>", "Record PII-scrubbed, pseudonymized shadow traffic to a JSONL file")
     .action(async (opts) => {
       const proxy = new McpGuardProxy({
         policyPath: opts.policy,
@@ -305,6 +307,7 @@ export function createCliProgram(): Command {
         dataDir: opts.dataDir,
         sandboxId: opts.sandbox,
         studioUrl: opts.studioUrl,
+        recordShadowPath: opts.recordShadow ? path.resolve(opts.recordShadow) : undefined,
       });
 
       const shutdown = async () => {
@@ -855,6 +858,41 @@ export function createCliProgram(): Command {
           );
         }
       }
+    });
+
+  // --- import-shadow ---
+  program
+    .command("import-shadow")
+    .argument("<jsonlFile>", "Path to PII-scrubbed shadow JSONL recording from `twinbox guard --record-shadow`")
+    .option("-o, --out <path>", "Output scenario YAML path", "shadow-repro.yaml")
+    .option("--name <name>", "Optional scenario name")
+    .option("--policy <path>", "Optional policy YAML path to attach to generated scenario")
+    .option("--include-denied", "Include policy-denied shadow calls in replay steps", false)
+    .description("Convert a recorded production shadow JSONL log into a PII-free, runnable TwinBox scenario.yaml")
+    .action((jsonlFile: string, opts) => {
+      const res = importShadowToScenario(jsonlFile, {
+        name: opts.name,
+        policyPath: opts.policy,
+        includeDenied: Boolean(opts.includeDenied),
+      });
+      const outPath = path.resolve(opts.out);
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(outPath, res.yaml, "utf-8");
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            scenarioName: res.scenarioName,
+            recordsRead: res.recordsRead,
+            stepsGenerated: res.stepsGenerated,
+            totalRedactions: res.totalRedactions,
+            totalPseudonyms: res.totalPseudonyms,
+            outPath,
+          },
+          null,
+          2,
+        ),
+      );
     });
 
   twinCmd
