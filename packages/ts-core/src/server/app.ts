@@ -109,9 +109,32 @@ export function createTwinBoxApp(options: CreateAppOptions): Hono {
     cors({
       origin: "*",
       allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-      allowHeaders: ["Content-Type", "Authorization", "Accept"],
+      allowHeaders: [
+        "Content-Type",
+        "Authorization",
+        "Accept",
+        "X-TwinBox-Agent-Id",
+        "X-TwinBox-Agent-Role",
+        "X-TwinBox-Delegator-Id",
+        "X-TwinBox-Delegator-Role",
+        "X-TwinBox-Delegation-Depth",
+        "X-TwinBox-Workflow-Id",
+      ],
     }),
   );
+
+  const extractSwarmHeaders = (c: { req: { header: (k: string) => string | undefined } }) => {
+    const depthRaw = c.req.header("x-twinbox-delegation-depth");
+    const depth = depthRaw !== undefined && depthRaw !== "" ? Number(depthRaw) : undefined;
+    return {
+      agentId: c.req.header("x-twinbox-agent-id") || undefined,
+      agentRole: c.req.header("x-twinbox-agent-role") || undefined,
+      delegatorId: c.req.header("x-twinbox-delegator-id") || undefined,
+      delegatorRole: c.req.header("x-twinbox-delegator-role") || undefined,
+      delegationDepth: Number.isFinite(depth) ? depth : undefined,
+      workflowId: c.req.header("x-twinbox-workflow-id") || undefined,
+    };
+  };
 
   // --- Unified MCP JSON-RPC 2.0 Endpoint ---
   app.post("/mcp", async (c) => {
@@ -128,7 +151,7 @@ export function createTwinBoxApp(options: CreateAppOptions): Hono {
         400,
       );
     }
-    const response = await handleMcpJsonRpc(runtime, rpc);
+    const response = await handleMcpJsonRpc(runtime, rpc, extractSwarmHeaders(c));
     return c.json(response, 200);
   });
 
@@ -353,6 +376,70 @@ export function createTwinBoxApp(options: CreateAppOptions): Hono {
   app.get("/api/v1/traces/verify", (c) => {
     const verification = runtime.store.verifyTraceChain();
     return c.json(verification, verification.valid ? 200 : 409);
+  });
+
+  app.get("/api/v1/swarm/audit", (c) => {
+    const traces = runtime.store.listTraces({ limit: 5000 });
+    const agentMap = new Map<string, { agentId: string; role: string; calls: number; denied: number }>();
+    const edgeMap = new Map<
+      string,
+      { fromId: string; fromRole: string; toId: string; toRole: string; count: number; denied: number }
+    >();
+    const workflows = new Set<string>();
+    const collusionAlerts: Array<Record<string, unknown>> = [];
+
+    for (const t of traces) {
+      const aId = t.agent_id || "default";
+      const aRole = t.agent_role || "";
+      const wf = t.workflow_id || "default";
+      workflows.add(wf);
+      const isDeny = t.policy_decision === "deny";
+
+      const existing = agentMap.get(aId) ?? { agentId: aId, role: aRole, calls: 0, denied: 0 };
+      existing.calls++;
+      if (aRole && !existing.role) existing.role = aRole;
+      if (isDeny) existing.denied++;
+      agentMap.set(aId, existing);
+
+      if (t.delegator_id || t.delegator_role) {
+        const fromId = t.delegator_id || t.delegator_role || "unknown";
+        const fromRole = t.delegator_role || "";
+        const key = `${fromId}|${fromRole}|${aId}|${aRole}`;
+        const edge = edgeMap.get(key) ?? {
+          fromId,
+          fromRole,
+          toId: aId,
+          toRole: aRole,
+          count: 0,
+          denied: 0,
+        };
+        edge.count++;
+        if (isDeny) edge.denied++;
+        edgeMap.set(key, edge);
+      }
+
+      if (isDeny) {
+        collusionAlerts.push({
+          seq: t.seq,
+          agentId: aId,
+          agentRole: aRole,
+          delegatorId: t.delegator_id || "",
+          delegatorRole: t.delegator_role || "",
+          workflowId: wf,
+          operation: t.operation,
+          ruleId: t.policy_rule_id,
+          message: t.policy_message,
+        });
+      }
+    }
+
+    return c.json({
+      totalTraces: traces.length,
+      agents: Array.from(agentMap.values()),
+      delegationEdges: Array.from(edgeMap.values()),
+      workflows: Array.from(workflows).sort(),
+      collusionAlerts,
+    });
   });
 
   app.delete("/api/v1/traces", (c) => {

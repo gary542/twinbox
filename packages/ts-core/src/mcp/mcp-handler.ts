@@ -3,7 +3,7 @@ import { SlackTwin } from "../twins/slack.js";
 import { StripeTwin } from "../twins/stripe.js";
 import { LinearTwin } from "../twins/linear.js";
 import type { TwinBoxRuntime } from "../server/runtime.js";
-import type { McpToolDefinition } from "../types.js";
+import type { McpToolDefinition, SwarmContext } from "../types.js";
 
 export interface JsonRpcRequest {
   jsonrpc?: string;
@@ -48,6 +48,7 @@ function inferTwinFromTool(toolName: string, runtime: TwinBoxRuntime): string {
 export async function handleMcpJsonRpc(
   runtime: TwinBoxRuntime,
   rpc: JsonRpcRequest,
+  swarm?: SwarmContext,
 ): Promise<JsonRpcResponse> {
   const id = rpc.id ?? null;
 
@@ -83,7 +84,7 @@ export async function handleMcpJsonRpc(
       };
 
     case "tools/call":
-      return await handleToolCall(runtime, id, rpc.params ?? {});
+      return await handleToolCall(runtime, id, rpc.params ?? {}, swarm);
 
     default:
       return {
@@ -98,6 +99,7 @@ async function handleToolCall(
   runtime: TwinBoxRuntime,
   id: string | number | null,
   params: Record<string, unknown>,
+  swarm?: SwarmContext,
 ): Promise<JsonRpcResponse> {
   const start = performance.now();
   const toolName = typeof params.name === "string" ? params.name : "";
@@ -115,6 +117,13 @@ async function handleToolCall(
   }
 
   const twin = inferTwinFromTool(toolName, runtime);
+  const traceSwarm = {
+    agent_id: swarm?.agentId || "default",
+    agent_role: swarm?.agentRole || "",
+    delegator_id: swarm?.delegatorId || "",
+    delegator_role: swarm?.delegatorRole || "",
+    workflow_id: swarm?.workflowId || "default",
+  };
 
   // 1. Policy Evaluation
   const policyRes = runtime.policy.evaluate({
@@ -124,6 +133,12 @@ async function handleToolCall(
     method: "tools/call",
     args,
     payload: args,
+    agentId: swarm?.agentId,
+    agentRole: swarm?.agentRole,
+    delegatorId: swarm?.delegatorId,
+    delegatorRole: swarm?.delegatorRole,
+    delegationDepth: swarm?.delegationDepth,
+    workflowId: swarm?.workflowId,
   });
 
   if (policyRes.decision === "deny") {
@@ -149,6 +164,7 @@ async function handleToolCall(
       policy_decision: "deny",
       policy_rule_id: policyRes.ruleId,
       policy_message: policyRes.message,
+      ...traceSwarm,
     });
     return { jsonrpc: "2.0", id, error: errObj };
   }
@@ -273,6 +289,7 @@ async function handleToolCall(
     policy_decision: policyRes.decision,
     policy_rule_id: policyRes.ruleId,
     policy_message: policyRes.message,
+    ...traceSwarm,
   });
 
   return {

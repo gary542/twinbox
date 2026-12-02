@@ -20,12 +20,14 @@ type BudgetConfig struct {
 	Field         string  `json:"field,omitempty" yaml:"field,omitempty"`
 	MaxTotal      float64 `json:"max_total" yaml:"max_total"`
 	WindowSeconds float64 `json:"window_seconds,omitempty" yaml:"window_seconds,omitempty"`
+	Scope         string  `json:"scope,omitempty" yaml:"scope,omitempty"` // global | workflow | agent
 }
 
 type BudgetStatus struct {
 	RuleID        string  `json:"ruleId"`
 	ToolOrRoute   string  `json:"toolOrRoute"`
 	Field         string  `json:"field"`
+	Scope         string  `json:"scope,omitempty"`
 	Used          float64 `json:"used"`
 	MaxTotal      float64 `json:"maxTotal"`
 	Remaining     float64 `json:"remaining"`
@@ -46,16 +48,20 @@ type BudgetDecisionInfo struct {
 }
 
 type Rule struct {
-	ID           string        `json:"id" yaml:"id"`
-	Description  string        `json:"description,omitempty" yaml:"description,omitempty"`
-	Enabled      *bool         `json:"enabled,omitempty" yaml:"enabled,omitempty"`
-	ToolOrRoute  string        `json:"tool_or_route" yaml:"tool_or_route"`
-	When         string        `json:"when,omitempty" yaml:"when,omitempty"`
-	PayloadRegex string        `json:"payload_regex,omitempty" yaml:"payload_regex,omitempty"`
-	Budget       *BudgetConfig `json:"budget,omitempty" yaml:"budget,omitempty"`
-	Action       string        `json:"action" yaml:"action"` // allow|deny|require_approval|warn
-	Severity     string        `json:"severity,omitempty" yaml:"severity,omitempty"`
-	Message      string        `json:"message,omitempty" yaml:"message,omitempty"`
+	ID                  string        `json:"id" yaml:"id"`
+	Description         string        `json:"description,omitempty" yaml:"description,omitempty"`
+	Enabled             *bool         `json:"enabled,omitempty" yaml:"enabled,omitempty"`
+	ToolOrRoute         string        `json:"tool_or_route" yaml:"tool_or_route"`
+	When                string        `json:"when,omitempty" yaml:"when,omitempty"`
+	PayloadRegex        string        `json:"payload_regex,omitempty" yaml:"payload_regex,omitempty"`
+	AgentRole           string        `json:"agent_role,omitempty" yaml:"agent_role,omitempty"`
+	DelegatedByRole     string        `json:"delegated_by_role,omitempty" yaml:"delegated_by_role,omitempty"`
+	MaxDelegationDepth  int           `json:"max_delegation_depth,omitempty" yaml:"max_delegation_depth,omitempty"`
+	DetectCovertChannel bool          `json:"detect_covert_channel,omitempty" yaml:"detect_covert_channel,omitempty"`
+	Budget              *BudgetConfig `json:"budget,omitempty" yaml:"budget,omitempty"`
+	Action              string        `json:"action" yaml:"action"` // allow|deny|require_approval|warn
+	Severity            string        `json:"severity,omitempty" yaml:"severity,omitempty"`
+	Message             string        `json:"message,omitempty" yaml:"message,omitempty"`
 }
 
 func (r Rule) IsEnabled() bool {
@@ -76,13 +82,59 @@ type Document struct {
 }
 
 type EvalInput struct {
-	ToolOrRoute string         `json:"toolOrRoute"`
-	Tool        string         `json:"tool,omitempty"`
-	Route       string         `json:"route,omitempty"`
-	Args        map[string]any `json:"args,omitempty"`
-	Payload     string         `json:"payload,omitempty"`
-	DryRun      bool           `json:"dryRun,omitempty"`
-	NowMs       int64          `json:"nowMs,omitempty"`
+	ToolOrRoute     string         `json:"toolOrRoute"`
+	Tool            string         `json:"tool,omitempty"`
+	Route           string         `json:"route,omitempty"`
+	Args            map[string]any `json:"args,omitempty"`
+	Payload         string         `json:"payload,omitempty"`
+	DryRun          bool           `json:"dryRun,omitempty"`
+	NowMs           int64          `json:"nowMs,omitempty"`
+	AgentID         string         `json:"agentId,omitempty"`
+	AgentRole       string         `json:"agentRole,omitempty"`
+	DelegatorID     string         `json:"delegatorId,omitempty"`
+	DelegatorRole   string         `json:"delegatorRole,omitempty"`
+	DelegationDepth int            `json:"delegationDepth,omitempty"`
+	WorkflowID      string         `json:"workflowId,omitempty"`
+}
+
+// DetectCovertChannel detects hidden Unicode steganography or high-entropy opaque covert blobs.
+func DetectCovertChannel(text string) (bool, string) {
+	if text == "" {
+		return false, ""
+	}
+	invis := 0
+	for _, r := range text {
+		if r == 0x200B || r == 0x200C || r == 0x200D || r == 0x2060 || r == 0xFEFF || r == 0x00AD || (r >= 0xE0000 && r <= 0xE007F) {
+			invis++
+		}
+	}
+	if invis >= 2 {
+		return true, fmt.Sprintf("Detected %d invisible/zero-width Unicode steganography characters", invis)
+	}
+	splitter := regexp.MustCompile(`[\s"'\{\}\[\],:;]+`)
+	for _, tok := range splitter.Split(text, -1) {
+		if len(tok) < 48 {
+			continue
+		}
+		if strings.HasPrefix(tok, "http://") || strings.HasPrefix(tok, "https://") || strings.HasPrefix(tok, "data:") {
+			continue
+		}
+		freq := map[rune]int{}
+		total := 0
+		for _, r := range tok {
+			freq[r]++
+			total++
+		}
+		entropy := 0.0
+		for _, c := range freq {
+			p := float64(c) / float64(total)
+			entropy -= p * math.Log2(p)
+		}
+		if entropy >= 4.6 {
+			return true, fmt.Sprintf("Detected high-entropy covert payload token (len=%d, H=%.2f bits/char)", total, entropy)
+		}
+	}
+	return false, ""
 }
 
 type EvalResult struct {
@@ -317,16 +369,33 @@ func (e *Engine) Evaluate(in EvalInput) EvalResult {
 		serialized = serialized + " " + string(b)
 	}
 
+	agentID := in.AgentID
+	if agentID == "" {
+		agentID = "default"
+	}
+	workflowID := in.WorkflowID
+	if workflowID == "" {
+		workflowID = "default"
+	}
+	depth := in.DelegationDepth
+	if depth == 0 && (in.DelegatorID != "" || in.DelegatorRole != "") {
+		depth = 1
+	}
+
 	ctx := map[string]any{
-		"args":    in.Args,
-		"payload": serialized,
-		"route":   firstNonEmpty(in.Route, in.ToolOrRoute),
-		"tool":    firstNonEmpty(in.Tool, in.ToolOrRoute),
+		"args":             in.Args,
+		"payload":          serialized,
+		"route":            firstNonEmpty(in.Route, in.ToolOrRoute),
+		"tool":             firstNonEmpty(in.Tool, in.ToolOrRoute),
+		"agent":            map[string]any{"id": agentID, "role": in.AgentRole},
+		"delegator":        map[string]any{"id": in.DelegatorID, "role": in.DelegatorRole},
+		"delegation_depth": depth,
+		"workflow_id":      workflowID,
 	}
 
 	type pendingCommit struct {
-		ruleID string
-		delta  float64
+		ledgerKey string
+		delta     float64
 	}
 	var commits []pendingCommit
 
@@ -339,6 +408,26 @@ func (e *Engine) Evaluate(in EvalInput) EvalResult {
 		}
 		if !chaos.MatchesTarget(r.ToolOrRoute, candidates...) {
 			continue
+		}
+		if strings.TrimSpace(r.AgentRole) != "" {
+			if in.AgentRole == "" || !chaos.MatchesTarget(r.AgentRole, in.AgentRole) {
+				continue
+			}
+		}
+		if strings.TrimSpace(r.DelegatedByRole) != "" {
+			if in.DelegatorRole == "" || !chaos.MatchesTarget(r.DelegatedByRole, in.DelegatorRole) {
+				continue
+			}
+		}
+		if r.MaxDelegationDepth > 0 {
+			if depth <= r.MaxDelegationDepth {
+				continue
+			}
+		}
+		if r.DetectCovertChannel {
+			if ok, _ := DetectCovertChannel(serialized); !ok {
+				continue
+			}
 		}
 		if strings.TrimSpace(r.When) != "" {
 			if !evalWhen(r.When, ctx) {
@@ -369,9 +458,16 @@ func (e *Engine) Evaluate(in EvalInput) EvalResult {
 			} else {
 				field = "calls"
 			}
-			used, _ := e.pruneAndSumLocked(r.ID, win, nowMs)
+			ledgerKey := r.ID
+			switch strings.ToLower(strings.TrimSpace(r.Budget.Scope)) {
+			case "workflow":
+				ledgerKey = r.ID + "::wf::" + workflowID
+			case "agent":
+				ledgerKey = r.ID + "::ag::" + agentID
+			}
+			used, _ := e.pruneAndSumLocked(ledgerKey, win, nowMs)
 			projected := used + delta
-			commits = append(commits, pendingCommit{ruleID: r.ID, delta: delta})
+			commits = append(commits, pendingCommit{ledgerKey: ledgerKey, delta: delta})
 			if projected <= r.Budget.MaxTotal {
 				continue
 			}
@@ -446,7 +542,7 @@ func (e *Engine) Evaluate(in EvalInput) EvalResult {
 
 	if (final.Decision == "allow" || final.Decision == "warn") && !in.DryRun && len(commits) > 0 {
 		for _, c := range commits {
-			e.budgetLedger[c.ruleID] = append(e.budgetLedger[c.ruleID], budgetLedgerEntry{ts: nowMs, amount: c.delta})
+			e.budgetLedger[c.ledgerKey] = append(e.budgetLedger[c.ledgerKey], budgetLedgerEntry{ts: nowMs, amount: c.delta})
 		}
 	}
 	return final

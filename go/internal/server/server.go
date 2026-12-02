@@ -324,8 +324,38 @@ func (s *Server) writeAndTraceREST(w http.ResponseWriter, start time.Time, twin,
 	s.recordTrace("rest", twin, method, op, reqJSON, string(b), status, time.Since(start), chaosLabel, pol)
 }
 
+type swarmHeaders struct {
+	AgentID         string
+	AgentRole       string
+	DelegatorID     string
+	DelegatorRole   string
+	DelegationDepth int
+	WorkflowID      string
+}
+
+func extractSwarmHeaders(r *http.Request) swarmHeaders {
+	depth, _ := strconv.Atoi(strings.TrimSpace(r.Header.Get("X-TwinBox-Delegation-Depth")))
+	agentID := strings.TrimSpace(r.Header.Get("X-TwinBox-Agent-Id"))
+	if agentID == "" {
+		agentID = "default"
+	}
+	workflowID := strings.TrimSpace(r.Header.Get("X-TwinBox-Workflow-Id"))
+	if workflowID == "" {
+		workflowID = "default"
+	}
+	return swarmHeaders{
+		AgentID:         agentID,
+		AgentRole:       strings.TrimSpace(r.Header.Get("X-TwinBox-Agent-Role")),
+		DelegatorID:     strings.TrimSpace(r.Header.Get("X-TwinBox-Delegator-Id")),
+		DelegatorRole:   strings.TrimSpace(r.Header.Get("X-TwinBox-Delegator-Role")),
+		DelegationDepth: depth,
+		WorkflowID:      workflowID,
+	}
+}
+
 func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
+	swarm := extractSwarmHeaders(r)
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -386,10 +416,16 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 
 		// 1. Policy check
 		polRes := s.Policy.Evaluate(policy.EvalInput{
-			ToolOrRoute: toolName,
-			Tool:        toolName,
-			Args:        args,
-			Payload:     argsJSON,
+			ToolOrRoute:     toolName,
+			Tool:            toolName,
+			Args:            args,
+			Payload:         argsJSON,
+			AgentID:         swarm.AgentID,
+			AgentRole:       swarm.AgentRole,
+			DelegatorID:     swarm.DelegatorID,
+			DelegatorRole:   swarm.DelegatorRole,
+			DelegationDepth: swarm.DelegationDepth,
+			WorkflowID:      swarm.WorkflowID,
 		})
 		if polRes.Decision == "deny" {
 			msg := polRes.Message
@@ -411,7 +447,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 				"tool":     toolName,
 				"message":  msg,
 			})
-			s.recordTrace("mcp", twinName, "tools/call", toolName, argsJSON, string(b), http.StatusForbidden, time.Since(start), "", polRes)
+			s.recordTraceSwarm("mcp", twinName, "tools/call", toolName, argsJSON, string(b), http.StatusForbidden, time.Since(start), "", polRes, swarm)
 			return
 		}
 		if polRes.Decision == "require_approval" {
@@ -491,7 +527,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(b)
 
-		s.recordTrace("mcp", twinName, "tools/call", toolName, argsJSON, string(textBytes), res.Status, time.Since(start), chaosLabel, polRes)
+		s.recordTraceSwarm("mcp", twinName, "tools/call", toolName, argsJSON, string(textBytes), res.Status, time.Since(start), chaosLabel, polRes, swarm)
 		return
 
 	default:
@@ -717,6 +753,105 @@ func (s *Server) handleStudioAPI(w http.ResponseWriter, r *http.Request) {
 			code = http.StatusConflict
 		}
 		writeJSON(w, code, res)
+
+	case path == "/swarm/audit" && r.Method == http.MethodGet:
+		traces, err := s.Store.ListTraces(5000, "")
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		type agentStat struct {
+			AgentID string `json:"agentId"`
+			Role    string `json:"role"`
+			Calls   int    `json:"calls"`
+			Denied  int    `json:"denied"`
+		}
+		type edgeStat struct {
+			FromID   string `json:"fromId"`
+			FromRole string `json:"fromRole"`
+			ToID     string `json:"toId"`
+			ToRole   string `json:"toRole"`
+			Count    int    `json:"count"`
+			Denied   int    `json:"denied"`
+		}
+		agentMap := map[string]*agentStat{}
+		edgeMap := map[string]*edgeStat{}
+		wfSet := map[string]bool{}
+		alerts := make([]map[string]any, 0)
+
+		for _, t := range traces {
+			aID := t.AgentID
+			if aID == "" {
+				aID = "default"
+			}
+			wf := t.WorkflowID
+			if wf == "" {
+				wf = "default"
+			}
+			wfSet[wf] = true
+			isDeny := t.PolicyDecision == "deny"
+
+			ag, ok := agentMap[aID]
+			if !ok {
+				ag = &agentStat{AgentID: aID, Role: t.AgentRole}
+				agentMap[aID] = ag
+			}
+			ag.Calls++
+			if t.AgentRole != "" && ag.Role == "" {
+				ag.Role = t.AgentRole
+			}
+			if isDeny {
+				ag.Denied++
+			}
+			if t.DelegatorID != "" || t.DelegatorRole != "" {
+				fromID := t.DelegatorID
+				if fromID == "" {
+					fromID = t.DelegatorRole
+				}
+				key := fromID + "|" + t.DelegatorRole + "|" + aID + "|" + t.AgentRole
+				ed, ok := edgeMap[key]
+				if !ok {
+					ed = &edgeStat{FromID: fromID, FromRole: t.DelegatorRole, ToID: aID, ToRole: t.AgentRole}
+					edgeMap[key] = ed
+				}
+				ed.Count++
+				if isDeny {
+					ed.Denied++
+				}
+			}
+			if isDeny {
+				alerts = append(alerts, map[string]any{
+					"seq":           t.Seq,
+					"agentId":       aID,
+					"agentRole":     t.AgentRole,
+					"delegatorId":   t.DelegatorID,
+					"delegatorRole": t.DelegatorRole,
+					"workflowId":    wf,
+					"operation":     t.Operation,
+					"ruleId":        t.PolicyRuleID,
+					"message":       t.PolicyMessage,
+				})
+			}
+		}
+		agents := make([]*agentStat, 0, len(agentMap))
+		for _, a := range agentMap {
+			agents = append(agents, a)
+		}
+		edges := make([]*edgeStat, 0, len(edgeMap))
+		for _, e := range edgeMap {
+			edges = append(edges, e)
+		}
+		workflows := make([]string, 0, len(wfSet))
+		for wf := range wfSet {
+			workflows = append(workflows, wf)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"totalTraces":     len(traces),
+			"agents":          agents,
+			"delegationEdges": edges,
+			"workflows":       workflows,
+			"collusionAlerts": alerts,
+		})
 
 	case path == "/traces":
 		if r.Method == http.MethodGet {
@@ -962,6 +1097,10 @@ func (s *Server) createApproval(toolOrRoute string, pol policy.EvalResult, args 
 }
 
 func (s *Server) recordTrace(protocol, twin, method, op, reqJSON, respJSON string, status int, dur time.Duration, chaosApplied string, pol policy.EvalResult) {
+	s.recordTraceSwarm(protocol, twin, method, op, reqJSON, respJSON, status, dur, chaosApplied, pol, swarmHeaders{AgentID: "default", WorkflowID: "default"})
+}
+
+func (s *Server) recordTraceSwarm(protocol, twin, method, op, reqJSON, respJSON string, status int, dur time.Duration, chaosApplied string, pol policy.EvalResult, swarm swarmHeaders) {
 	t := &storage.Trace{
 		RunID:          s.ActiveRunID(),
 		TimestampMs:    time.Now().UnixMilli(),
@@ -977,6 +1116,11 @@ func (s *Server) recordTrace(protocol, twin, method, op, reqJSON, respJSON strin
 		PolicyDecision: pol.Decision,
 		PolicyRuleID:   pol.RuleID,
 		PolicyMessage:  pol.Message,
+		AgentID:        swarm.AgentID,
+		AgentRole:      swarm.AgentRole,
+		DelegatorID:    swarm.DelegatorID,
+		DelegatorRole:  swarm.DelegatorRole,
+		WorkflowID:     swarm.WorkflowID,
 	}
 	_, _ = s.Store.RecordTrace(t)
 	s.Events.Publish("trace", t)

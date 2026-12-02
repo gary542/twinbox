@@ -567,7 +567,7 @@ export function createCliProgram(): Command {
 
   twinCmd
     .command("connect")
-    .argument("<twin>", "Enterprise twin to provision on TwinBox Cloud (salesforce|jira|okta|banking)")
+    .argument("<twin>", "Enterprise twin to provision on TwinBox Cloud (salesforce|jira|okta|banking|aws-iam)")
     .option("--name <name>", "Optional sandbox name")
     .option("-d, --data-dir <dir>", "Data directory", ".twinbox")
     .description("Provision a hosted SQLite Durable Object Enterprise Twin on TwinBox Cloud")

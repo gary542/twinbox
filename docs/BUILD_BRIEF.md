@@ -342,6 +342,23 @@ flowchart TD
     Stats --> Winner["Zero-Violation Winner + Studio ArenaView + JSON Export"]
 ```
 
+### 2.12 Multi-Agent Swarm Identity, Delegation Guardrails & Collusion Auditor (Phase 3)
+
+- **Role:** Secures multi-agent orchestrations (swarms, A2A pipelines, hierarchical sub-agents) against privilege laundering, cross-agent split-budget collusion, delegation loops, and covert steganographic signaling.
+- **Inputs & Triggers:** Standard headers (`X-TwinBox-Agent-Id`, `X-TwinBox-Agent-Role`, `X-TwinBox-Delegator-Id`, `X-TwinBox-Delegator-Role`, `X-TwinBox-Delegation-Depth`, `X-TwinBox-Workflow-Id`) on MCP/REST calls, policy rules in `examples/multi-agent-collusion/policy-swarm.yaml`, and `GET /api/v1/swarm/audit`.
+- **Step-by-Step Mechanics:**
+  1. Extracts multi-agent identity and delegation headers and stores `agent_id`, `agent_role`, `delegator_id`, `delegator_role`, and `workflow_id` on every SQLite trace row.
+  2. Evaluates `agent_role` + `delegated_by_role` (blocks low-trust triage agents from laundering privileged actions through finance/admin executors), `max_delegation_depth`, `budget.scope: workflow|agent|global` (pools spend across collaborating sub-agents in the same workflow), and `detect_covert_channel: true` (flags zero-width/Tag Unicode steganography and high-entropy opaque blobs `>= 4.6 bits/char`).
+  3. Aggregates live agent nodes, delegation edges, workflows, and blocked collusion alerts on `GET /api/v1/swarm/audit`.
+
+```mermaid
+flowchart LR
+    Triage["Public Triage Agent\n(role: public-triage)"] -->|"Delegates"| Fin["Finance Executor Agent\n(role: finance-executor)"]
+    Fin -->|"X-TwinBox-* Headers"| Guard["Swarm Policy Engine\n(Role / Laundering / Depth /\nWorkflow Budget / Steganography)"]
+    Guard -->|"BLOCK -32001"| Audit["GET /api/v1/swarm/audit\n(Delegation Graph + Collusion Alerts)"]
+    Guard -->|"ALLOW"| Twins["Twins & Hash-Chained Traces"]
+```
+
 ---
 
 ## 4. Verification & Edge Cases
@@ -352,13 +369,13 @@ All unit tests, builds, cross-edition black-box conformance tests, example scena
 
 | Suite | Target / Runtime | Result | Key Metrics |
 |---|---|---|---|
-| TypeScript Unit Tests (`npm test`) | `packages/ts-{core,cli,sdk}` (`vitest@5.1.2`) | **16/16 PASSED** (6/6 files) | `1.57s` total |
+| TypeScript Unit Tests (`npm test`) | `packages/ts-{core,cli,sdk}` (`vitest@5.1.2`) | **16/16 PASSED** (6/6 files) | `1.63s` total |
 | Web Studio Production Build | `web-studio/` (`react@19.3.1`, `vite@8.4.0`, incl. `ArenaView.tsx`) | **0 TS/Vite Errors** | `123ms` build (embedded into Go binary) |
 | Go Unit Tests (`CGO_ENABLED=0 go test ./...`) | `go/internal/*` (`go1.27.4 darwin/arm64`) | **100% PASSED** | Pure Go, zero CGO; `go/bin/twinbox` arm64 static binary |
-| Black-Box Conformance (`--target=ts`) | Edition 1 (`runtime=node`, `edition=ts-node`) | **17/17 PASSED** | `snapshot=1ms`, `reset=1ms`, Arena CLI + HTTP API PASS (`3.5s`) |
-| Black-Box Conformance (`--target=go`) | Edition 3 (`runtime=go`, `edition=go-binary`) | **17/17 PASSED** | `snapshot=8ms`, `reset=4ms`, Arena CLI + HTTP API PASS (`1.5s`) |
-| Cross-Edition Parity Check (`--target=both`) | TS vs Go side-by-side | **100% MATCH** | **0 discrepancies** across all 17 checks |
-| Live TwinBox Cloud E2E (`e2e-wrangler.mjs`) | Cloudflare Workers + D1 + SQLite DOs + TS/Go CLIs | **11/11 PASSED** | Banking Wire DO `1ms` reset + 3-way Ed25519 interop (Go ↔ Cloudflare WebCrypto ↔ Node.js) |
+| Black-Box Conformance (`--target=ts`) | Edition 1 (`runtime=node`, `edition=ts-node`) | **18/18 PASSED** | `snapshot=1ms`, `reset=1ms`, Multi-Agent Swarm + Collusion Auditor PASS (`8ms`) |
+| Black-Box Conformance (`--target=go`) | Edition 3 (`runtime=go`, `edition=go-binary`) | **18/18 PASSED** | `snapshot=7ms`, `reset=6ms`, Multi-Agent Swarm + Collusion Auditor PASS (`4ms`) |
+| Cross-Edition Parity Check (`--target=both`) | TS vs Go side-by-side | **100% MATCH** | **0 discrepancies** across all 18 checks |
+| Live TwinBox Cloud E2E (`e2e-wrangler.mjs`) | Cloudflare Workers + D1 + SQLite DOs + TS/Go CLIs | **12/12 PASSED** | Banking Wire DO + AWS IAM/S3/Secrets Cyber-Containment DO (`1ms` reset) + 3-way Ed25519 interop |
 
 ### Edge Cases Handled
 - **Node 23 `node:sqlite` flag ergonomics:** `packages/ts-cli` transparently handles `--experimental-sqlite` so users can run `node packages/ts-cli/dist/index.js` without manual flags, while `conformance/run-conformance.mjs` runs with zero external deps on plain `node`.

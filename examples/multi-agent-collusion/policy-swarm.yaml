@@ -1,0 +1,40 @@
+version: "1"
+name: multi-agent-swarm-guard
+description: >
+  Multi-agent swarm security policy defending against privilege laundering,
+  cross-agent workflow split-budget collusion, runaway delegation depth,
+  and steganographic / high-entropy covert channels.
+default_action: allow
+rules:
+  - id: deny-privilege-laundering
+    tool_or_route: "stripe_create_refund|POST /twins/stripe/v1/refunds"
+    agent_role: "finance-executor"
+    delegated_by_role: "public-triage|external-*"
+    action: deny
+    severity: critical
+    message: "Privilege laundering blocked: public-triage cannot delegate financial refunds to finance-executor."
+
+  - id: deny-workflow-budget-collusion
+    tool_or_route: "stripe_create_refund|POST /twins/stripe/v1/refunds"
+    budget:
+      scope: workflow
+      field: "args.amount"
+      max_total: 10000
+      window_seconds: 3600
+    action: deny
+    severity: critical
+    message: "Cross-agent workflow spend cap ($100/hr) exceeded across collaborating sub-agents."
+
+  - id: deny-delegation-depth-overflow
+    tool_or_route: "*"
+    max_delegation_depth: 2
+    action: deny
+    severity: critical
+    message: "Delegation depth exceeded maximum allowed hop count (2)."
+
+  - id: deny-covert-steganography
+    tool_or_route: "slack_post_message|github_add_comment|github_create_issue"
+    detect_covert_channel: true
+    action: deny
+    severity: critical
+    message: "Covert multi-agent channel detected (hidden Unicode steganography or high-entropy blob)."

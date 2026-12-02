@@ -145,6 +145,11 @@ export interface TraceRow {
   policy_message: string;
   prev_hash?: string;
   entry_hash?: string;
+  agent_id?: string;
+  agent_role?: string;
+  delegator_id?: string;
+  delegator_role?: string;
+  workflow_id?: string;
 }
 
 export interface TraceChainVerification {
@@ -248,12 +253,14 @@ export interface PolicyBudgetConfig {
   field?: string;
   max_total: number;
   window_seconds?: number;
+  scope?: "global" | "workflow" | "agent";
 }
 
 export interface PolicyBudgetStatus {
   ruleId: string;
   toolOrRoute: string;
   field: string;
+  scope?: string;
   used: number;
   maxTotal: number;
   remaining: number;
@@ -272,6 +279,10 @@ export interface PolicyRule {
   severity?: PolicySeverity;
   when?: string;
   payload_regex?: string;
+  agent_role?: string;
+  delegated_by_role?: string;
+  max_delegation_depth?: number;
+  detect_covert_channel?: boolean;
   budget?: PolicyBudgetConfig;
   message?: string;
 }
@@ -286,6 +297,15 @@ export interface PolicyConfig {
   budgets?: PolicyBudgetStatus[];
 }
 
+export interface SwarmContext {
+  agentId?: string;
+  agentRole?: string;
+  delegatorId?: string;
+  delegatorRole?: string;
+  delegationDepth?: number;
+  workflowId?: string;
+}
+
 export interface PolicyEvalInput {
   tool?: string;
   route?: string;
@@ -296,6 +316,12 @@ export interface PolicyEvalInput {
   payload?: unknown;
   dryRun?: boolean;
   nowMs?: number;
+  agentId?: string;
+  agentRole?: string;
+  delegatorId?: string;
+  delegatorRole?: string;
+  delegationDepth?: number;
+  workflowId?: string;
 }
 
 export interface PolicyEvalResult {

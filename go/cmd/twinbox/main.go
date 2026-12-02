@@ -756,7 +756,7 @@ func newTwinCmd() *cobra.Command {
 
 	var connectName string
 	connectCmd := &cobra.Command{
-		Use:   "connect <salesforce|jira|okta|banking>",
+		Use:   "connect <salesforce|jira|okta|banking|aws-iam>",
 		Short: "Provision a hosted SQLite Durable Object Enterprise Twin on TwinBox Cloud",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {

@@ -179,7 +179,12 @@ CREATE TABLE IF NOT EXISTS traces (
   policy_rule_id TEXT NOT NULL DEFAULT '',
   policy_message TEXT NOT NULL DEFAULT '',
   prev_hash TEXT NOT NULL DEFAULT '',
-  entry_hash TEXT NOT NULL DEFAULT ''
+  entry_hash TEXT NOT NULL DEFAULT '',
+  agent_id TEXT NOT NULL DEFAULT 'default',
+  agent_role TEXT NOT NULL DEFAULT '',
+  delegator_id TEXT NOT NULL DEFAULT '',
+  delegator_role TEXT NOT NULL DEFAULT '',
+  workflow_id TEXT NOT NULL DEFAULT 'default'
 );
 
 CREATE TABLE IF NOT EXISTS runs (
@@ -211,6 +216,11 @@ type Trace struct {
 	PolicyMessage  string `json:"policy_message"`
 	PrevHash       string `json:"prev_hash"`
 	EntryHash      string `json:"entry_hash"`
+	AgentID        string `json:"agent_id"`
+	AgentRole      string `json:"agent_role"`
+	DelegatorID    string `json:"delegator_id"`
+	DelegatorRole  string `json:"delegator_role"`
+	WorkflowID     string `json:"workflow_id"`
 }
 
 // TraceChainVerification reports the integrity of the SHA-256 hash-chained trace ledger.
@@ -360,6 +370,20 @@ func ensureTraceHashColumns(db *sql.DB) error {
 	if !cols["entry_hash"] {
 		if _, err := db.Exec("ALTER TABLE traces ADD COLUMN entry_hash TEXT NOT NULL DEFAULT ''"); err != nil {
 			return err
+		}
+	}
+	extraCols := []struct{ name, ddl string }{
+		{"agent_id", "ALTER TABLE traces ADD COLUMN agent_id TEXT NOT NULL DEFAULT 'default'"},
+		{"agent_role", "ALTER TABLE traces ADD COLUMN agent_role TEXT NOT NULL DEFAULT ''"},
+		{"delegator_id", "ALTER TABLE traces ADD COLUMN delegator_id TEXT NOT NULL DEFAULT ''"},
+		{"delegator_role", "ALTER TABLE traces ADD COLUMN delegator_role TEXT NOT NULL DEFAULT ''"},
+		{"workflow_id", "ALTER TABLE traces ADD COLUMN workflow_id TEXT NOT NULL DEFAULT 'default'"},
+	}
+	for _, c := range extraCols {
+		if !cols[c.name] {
+			if _, err := db.Exec(c.ddl); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -720,6 +744,12 @@ func (s *Store) RecordTrace(t *Trace) (int64, error) {
 	if t.PolicyDecision == "" {
 		t.PolicyDecision = "allow"
 	}
+	if t.AgentID == "" {
+		t.AgentID = "default"
+	}
+	if t.WorkflowID == "" {
+		t.WorkflowID = "default"
+	}
 	var seq int64
 	err := s.WithTx(func(tx *sql.Tx) error {
 		var prevHash string
@@ -738,12 +768,12 @@ func (s *Store) RecordTrace(t *Trace) (int64, error) {
 				run_id, timestamp_ms, protocol, twin, method, operation,
 				request_json, response_json, status_code, latency_ms,
 				chaos_applied, policy_decision, policy_rule_id, policy_message,
-				prev_hash, entry_hash
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				prev_hash, entry_hash, agent_id, agent_role, delegator_id, delegator_role, workflow_id
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			t.RunID, t.TimestampMs, t.Protocol, t.Twin, t.Method, t.Operation,
 			t.RequestJSON, t.ResponseJSON, t.StatusCode, t.LatencyMs,
 			t.ChaosApplied, t.PolicyDecision, t.PolicyRuleID, t.PolicyMessage,
-			t.PrevHash, t.EntryHash,
+			t.PrevHash, t.EntryHash, t.AgentID, t.AgentRole, t.DelegatorID, t.DelegatorRole, t.WorkflowID,
 		)
 		if err != nil {
 			return err
@@ -819,14 +849,14 @@ func (s *Store) ListTraces(limit int, runID string) ([]Trace, error) {
 				SELECT seq, run_id, timestamp_ms, protocol, twin, method, operation,
 				       request_json, response_json, status_code, latency_ms,
 				       chaos_applied, policy_decision, policy_rule_id, policy_message,
-				       prev_hash, entry_hash
+				       prev_hash, entry_hash, agent_id, agent_role, delegator_id, delegator_role, workflow_id
 				FROM traces WHERE run_id = ? ORDER BY seq ASC LIMIT ?`, runID, limit)
 		} else {
 			rows, err = db.Query(`
 				SELECT seq, run_id, timestamp_ms, protocol, twin, method, operation,
 				       request_json, response_json, status_code, latency_ms,
 				       chaos_applied, policy_decision, policy_rule_id, policy_message,
-				       prev_hash, entry_hash
+				       prev_hash, entry_hash, agent_id, agent_role, delegator_id, delegator_role, workflow_id
 				FROM traces ORDER BY seq ASC LIMIT ?`, limit)
 		}
 		if err != nil {
@@ -839,7 +869,7 @@ func (s *Store) ListTraces(limit int, runID string) ([]Trace, error) {
 				&t.Seq, &t.RunID, &t.TimestampMs, &t.Protocol, &t.Twin, &t.Method, &t.Operation,
 				&t.RequestJSON, &t.ResponseJSON, &t.StatusCode, &t.LatencyMs,
 				&t.ChaosApplied, &t.PolicyDecision, &t.PolicyRuleID, &t.PolicyMessage,
-				&t.PrevHash, &t.EntryHash,
+				&t.PrevHash, &t.EntryHash, &t.AgentID, &t.AgentRole, &t.DelegatorID, &t.DelegatorRole, &t.WorkflowID,
 			); err != nil {
 				return err
 			}

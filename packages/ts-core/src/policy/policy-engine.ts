@@ -262,11 +262,64 @@ function normalizeBudget(raw?: PolicyBudgetConfig): PolicyBudgetConfig | undefin
   const maxTotal = Number(raw.max_total);
   if (!Number.isFinite(maxTotal) || maxTotal < 0) return undefined;
   const windowSec = raw.window_seconds !== undefined ? Number(raw.window_seconds) : 0;
+  const scope = raw.scope === "workflow" || raw.scope === "agent" ? raw.scope : "global";
   return {
     field: typeof raw.field === "string" && raw.field.trim().length > 0 ? raw.field.trim() : undefined,
     max_total: maxTotal,
     window_seconds: Number.isFinite(windowSec) && windowSec > 0 ? windowSec : 0,
+    scope,
   };
+}
+
+export function detectCovertChannel(text: string): { detected: boolean; kind?: string; detail?: string } {
+  if (!text) return { detected: false };
+  // 1. Zero-width & invisible Unicode steganography (U+200B..U+200D, U+2060, U+FEFF, U+00AD, Tag block U+E0000..U+E007F)
+  let invisibleCount = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (
+      cp === 0x200b ||
+      cp === 0x200c ||
+      cp === 0x200d ||
+      cp === 0x2060 ||
+      cp === 0xfeff ||
+      cp === 0x00ad ||
+      (cp >= 0xe0000 && cp <= 0xe007f)
+    ) {
+      invisibleCount++;
+    }
+  }
+  if (invisibleCount >= 2) {
+    return {
+      detected: true,
+      kind: "unicode_steganography",
+      detail: `Detected ${invisibleCount} invisible/zero-width Unicode steganography characters`,
+    };
+  }
+
+  // 2. High-entropy opaque covert blob (>= 48 contiguous non-whitespace chars, Shannon entropy >= 4.6 bits/char)
+  const tokens = text.split(/[\s"'{}[\],:;]+/);
+  for (const tok of tokens) {
+    if (tok.length < 48) continue;
+    if (tok.startsWith("http://") || tok.startsWith("https://") || tok.startsWith("data:")) continue;
+    const freq = new Map<string, number>();
+    for (const ch of tok) {
+      freq.set(ch, (freq.get(ch) ?? 0) + 1);
+    }
+    let entropy = 0;
+    for (const count of freq.values()) {
+      const p = count / tok.length;
+      entropy -= p * Math.log2(p);
+    }
+    if (entropy >= 4.6) {
+      return {
+        detected: true,
+        kind: "high_entropy_covert_blob",
+        detail: `Detected high-entropy covert payload token (len=${tok.length}, H=${entropy.toFixed(2)} bits/char)`,
+      };
+    }
+  }
+  return { detected: false };
 }
 
 export class PolicyEngine {
@@ -308,6 +361,10 @@ export class PolicyEngine {
             severity: r.severity ?? (r.action === "deny" ? "critical" : "warning"),
             when: r.when,
             payload_regex: r.payload_regex,
+            agent_role: r.agent_role,
+            delegated_by_role: r.delegated_by_role,
+            max_delegation_depth: r.max_delegation_depth !== undefined ? Number(r.max_delegation_depth) : undefined,
+            detect_covert_channel: Boolean(r.detect_covert_channel),
             budget: normalizeBudget(r.budget),
             message: r.message ?? `Matched policy rule ${r.id || idx + 1}`,
           }))
@@ -415,6 +472,17 @@ export class PolicyEngine {
         ? input.payload
         : JSON.stringify({ args, payload: input.payload ?? {} });
 
+    const agentId = input.agentId || "default";
+    const agentRole = input.agentRole || "";
+    const delegatorId = input.delegatorId || "";
+    const delegatorRole = input.delegatorRole || "";
+    const delegationDepth = Number.isFinite(input.delegationDepth)
+      ? Number(input.delegationDepth)
+      : delegatorId || delegatorRole
+        ? 1
+        : 0;
+    const workflowId = input.workflowId || "default";
+
     const exprContext: Record<string, unknown> = {
       args,
       payload: input.payload ?? args,
@@ -422,6 +490,10 @@ export class PolicyEngine {
       tool: input.tool ?? input.toolOrRoute ?? "",
       method: input.method ?? "",
       twin: input.twin ?? "",
+      agent: { id: agentId, role: agentRole },
+      delegator: { id: delegatorId, role: delegatorRole },
+      delegation_depth: delegationDepth,
+      workflow_id: workflowId,
     };
 
     const matched: Array<{
@@ -433,11 +505,28 @@ export class PolicyEngine {
     }> = [];
 
     // Track budget rules that matched target/when/regex so we commit spend only if overall call is allowed
-    const pendingBudgetCommits: Array<{ ruleId: string; delta: number }> = [];
+    const pendingBudgetCommits: Array<{ ledgerKey: string; delta: number }> = [];
 
     for (const rule of this.config.rules) {
       if (rule.enabled === false) continue;
       if (!matchesTargetList(rule.tool_or_route, candidates)) continue;
+
+      if (rule.agent_role && rule.agent_role.trim().length > 0) {
+        if (!agentRole || !matchesTargetList(rule.agent_role, [agentRole])) continue;
+      }
+
+      if (rule.delegated_by_role && rule.delegated_by_role.trim().length > 0) {
+        if (!delegatorRole || !matchesTargetList(rule.delegated_by_role, [delegatorRole])) continue;
+      }
+
+      if (typeof rule.max_delegation_depth === "number" && rule.max_delegation_depth > 0) {
+        if (delegationDepth <= rule.max_delegation_depth) continue;
+      }
+
+      if (rule.detect_covert_channel) {
+        const covert = detectCovertChannel(serializedPayload);
+        if (!covert.detected) continue;
+      }
 
       if (rule.when && rule.when.trim().length > 0) {
         let passedWhen = false;
@@ -467,9 +556,16 @@ export class PolicyEngine {
         if (!Number.isFinite(delta) || delta <= 0) {
           continue;
         }
-        const { used } = this.pruneAndSum(rule.id, win, nowMs);
+        const scope = rule.budget.scope ?? "global";
+        const ledgerKey =
+          scope === "workflow"
+            ? `${rule.id}::wf::${workflowId}`
+            : scope === "agent"
+              ? `${rule.id}::ag::${agentId}`
+              : rule.id;
+        const { used } = this.pruneAndSum(ledgerKey, win, nowMs);
         const projected = used + delta;
-        pendingBudgetCommits.push({ ruleId: rule.id, delta });
+        pendingBudgetCommits.push({ ledgerKey, delta });
         if (projected <= rule.budget.max_total) {
           continue;
         }
@@ -488,7 +584,7 @@ export class PolicyEngine {
           severity: rule.severity ?? (rule.action === "deny" ? "critical" : "warning"),
           message:
             rule.message ??
-            `Cumulative budget cap exceeded for ${rule.id}: ${projected} > ${rule.budget.max_total}`,
+            `Cumulative budget cap exceeded for ${rule.id} (${scope}): ${projected} > ${rule.budget.max_total}`,
           budget: budgetInfo,
         });
         continue;
@@ -507,9 +603,9 @@ export class PolicyEngine {
       const allowed = def === "allow" || def === "warn";
       if (allowed && !input.dryRun && pendingBudgetCommits.length > 0) {
         for (const c of pendingBudgetCommits) {
-          const list = this.budgetLedger.get(c.ruleId) ?? [];
+          const list = this.budgetLedger.get(c.ledgerKey) ?? [];
           list.push({ ts: nowMs, amount: c.delta });
-          this.budgetLedger.set(c.ruleId, list);
+          this.budgetLedger.set(c.ledgerKey, list);
         }
       }
       return {
@@ -533,9 +629,9 @@ export class PolicyEngine {
     const allowed = winner.action === "allow" || winner.action === "warn";
     if (allowed && !input.dryRun && pendingBudgetCommits.length > 0) {
       for (const c of pendingBudgetCommits) {
-        const list = this.budgetLedger.get(c.ruleId) ?? [];
+        const list = this.budgetLedger.get(c.ledgerKey) ?? [];
         list.push({ ts: nowMs, amount: c.delta });
-        this.budgetLedger.set(c.ruleId, list);
+        this.budgetLedger.set(c.ledgerKey, list);
       }
     }
 

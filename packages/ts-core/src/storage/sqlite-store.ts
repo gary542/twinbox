@@ -161,7 +161,12 @@ CREATE TABLE IF NOT EXISTS traces (
   policy_rule_id TEXT NOT NULL DEFAULT '',
   policy_message TEXT NOT NULL DEFAULT '',
   prev_hash TEXT NOT NULL DEFAULT '',
-  entry_hash TEXT NOT NULL DEFAULT ''
+  entry_hash TEXT NOT NULL DEFAULT '',
+  agent_id TEXT NOT NULL DEFAULT 'default',
+  agent_role TEXT NOT NULL DEFAULT '',
+  delegator_id TEXT NOT NULL DEFAULT '',
+  delegator_role TEXT NOT NULL DEFAULT '',
+  workflow_id TEXT NOT NULL DEFAULT 'default'
 );
 
 CREATE TABLE IF NOT EXISTS runs (
@@ -241,6 +246,21 @@ export class SqliteStore {
     }
     if (!names.has("entry_hash")) {
       this.db.exec("ALTER TABLE traces ADD COLUMN entry_hash TEXT NOT NULL DEFAULT '';");
+    }
+    if (!names.has("agent_id")) {
+      this.db.exec("ALTER TABLE traces ADD COLUMN agent_id TEXT NOT NULL DEFAULT 'default';");
+    }
+    if (!names.has("agent_role")) {
+      this.db.exec("ALTER TABLE traces ADD COLUMN agent_role TEXT NOT NULL DEFAULT '';");
+    }
+    if (!names.has("delegator_id")) {
+      this.db.exec("ALTER TABLE traces ADD COLUMN delegator_id TEXT NOT NULL DEFAULT '';");
+    }
+    if (!names.has("delegator_role")) {
+      this.db.exec("ALTER TABLE traces ADD COLUMN delegator_role TEXT NOT NULL DEFAULT '';");
+    }
+    if (!names.has("workflow_id")) {
+      this.db.exec("ALTER TABLE traces ADD COLUMN workflow_id TEXT NOT NULL DEFAULT 'default';");
     }
   }
 
@@ -752,6 +772,11 @@ export class SqliteStore {
       policy_decision: trace.policy_decision ?? "allow",
       policy_rule_id: trace.policy_rule_id ?? "",
       policy_message: trace.policy_message ?? "",
+      agent_id: trace.agent_id ?? "default",
+      agent_role: trace.agent_role ?? "",
+      delegator_id: trace.delegator_id ?? "",
+      delegator_role: trace.delegator_role ?? "",
+      workflow_id: trace.workflow_id ?? "default",
     };
     const last = this.db
       .prepare("SELECT entry_hash FROM traces ORDER BY seq DESC LIMIT 1")
@@ -764,8 +789,8 @@ export class SqliteStore {
         run_id, timestamp_ms, protocol, twin, method, operation,
         request_json, response_json, status_code, latency_ms,
         chaos_applied, policy_decision, policy_rule_id, policy_message,
-        prev_hash, entry_hash
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        prev_hash, entry_hash, agent_id, agent_role, delegator_id, delegator_role, workflow_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const info = stmt.run(
       normalized.run_id,
@@ -784,6 +809,11 @@ export class SqliteStore {
       normalized.policy_message,
       prevHash,
       entryHash,
+      normalized.agent_id,
+      normalized.agent_role,
+      normalized.delegator_id,
+      normalized.delegator_role,
+      normalized.workflow_id,
     );
     return {
       ...normalized,

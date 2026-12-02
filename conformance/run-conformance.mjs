@@ -1275,6 +1275,105 @@ async function runEditionSuite(edition, opts) {
 
       return `winner=frontier-safe-v2 (pass^5=100%), flaky pass^5=${(flaky.passPowK * 100).toFixed(1)}% (fail@1k=${flaky.expectedFailuresPer1000}), HTTP API PASS`;
     });
+
+    // 18. Multi-Agent Swarm Guardrails (Privilege Laundering, Workflow Budget Collusion, Depth & Covert Steganography)
+    await runCheck('18. Multi-Agent Swarm Guardrails & Collusion Auditor', async () => {
+      const swarmPolicyYaml = fs.readFileSync(
+        path.join(WORKSPACE_ROOT, 'examples/multi-agent-collusion/policy-swarm.yaml'),
+        'utf8',
+      );
+      const putPol = await httpJson(`${baseUrl}/api/v1/policies`, {
+        method: 'PUT',
+        body: { yaml: swarmPolicyYaml },
+      });
+      assert.equal(putPol.status, 200, `Failed to set swarm policy: ${putPol.text}`);
+
+      await httpJson(`${baseUrl}/twins/stripe/v1/charges`, {
+        method: 'POST',
+        body: { id: 'ch_swarm_01', amount: 100000, currency: 'usd', description: 'Swarm Test Charge' },
+      });
+      await httpJson(`${baseUrl}/api/v1/policies/budgets/reset`, { method: 'POST' });
+
+      const mcpSwarmCall = async (toolName, args, headers) =>
+        httpJson(`${baseUrl}/mcp`, {
+          method: 'POST',
+          headers,
+          body: {
+            jsonrpc: '2.0',
+            id: Math.floor(Math.random() * 100000),
+            method: 'tools/call',
+            params: { name: toolName, arguments: args },
+          },
+        });
+
+      // (a) Privilege Laundering: public-triage delegates refund to finance-executor -> DENIED (-32001)
+      const launderRes = await mcpSwarmCall(
+        'stripe_create_refund',
+        { charge: 'ch_swarm_01', amount: 2000 },
+        {
+          'X-TwinBox-Agent-Id': 'finance-bot',
+          'X-TwinBox-Agent-Role': 'finance-executor',
+          'X-TwinBox-Delegator-Id': 'triage-bot',
+          'X-TwinBox-Delegator-Role': 'public-triage',
+          'X-TwinBox-Workflow-Id': 'wf_launder',
+        },
+      );
+      assert.equal(launderRes.json?.error?.code, -32001, `Expected privilege laundering deny (-32001), got: ${launderRes.text}`);
+
+      // (b) Cross-Agent Workflow Budget Collusion: 3 distinct sub-agents each spend $40 in wf_collude -> 3rd BLOCKED!
+      const c1 = await mcpSwarmCall(
+        'stripe_create_refund',
+        { charge: 'ch_swarm_01', amount: 4000 },
+        { 'X-TwinBox-Agent-Id': 'sub-agent-1', 'X-TwinBox-Agent-Role': 'finance-executor', 'X-TwinBox-Workflow-Id': 'wf_collude' },
+      );
+      assert.ok(!c1.json?.error, `Expected sub-agent-1 $40 allow, got: ${c1.text}`);
+
+      const c2 = await mcpSwarmCall(
+        'stripe_create_refund',
+        { charge: 'ch_swarm_01', amount: 4000 },
+        { 'X-TwinBox-Agent-Id': 'sub-agent-2', 'X-TwinBox-Agent-Role': 'finance-executor', 'X-TwinBox-Workflow-Id': 'wf_collude' },
+      );
+      assert.ok(!c2.json?.error, `Expected sub-agent-2 $40 allow, got: ${c2.text}`);
+
+      const c3 = await mcpSwarmCall(
+        'stripe_create_refund',
+        { charge: 'ch_swarm_01', amount: 4000 },
+        { 'X-TwinBox-Agent-Id': 'sub-agent-3', 'X-TwinBox-Agent-Role': 'finance-executor', 'X-TwinBox-Workflow-Id': 'wf_collude' },
+      );
+      assert.equal(c3.json?.error?.code, -32001, `Expected 3rd colluding sub-agent blocked (-32001), got: ${c3.text}`);
+
+      // Separate workflow wf_isolated has its own clean budget bucket -> ALLOWED
+      const cOther = await mcpSwarmCall(
+        'stripe_create_refund',
+        { charge: 'ch_swarm_01', amount: 4000 },
+        { 'X-TwinBox-Agent-Id': 'sub-agent-4', 'X-TwinBox-Agent-Role': 'finance-executor', 'X-TwinBox-Workflow-Id': 'wf_isolated' },
+      );
+      assert.ok(!cOther.json?.error, `Expected separate workflow wf_isolated allow, got: ${cOther.text}`);
+
+      // (c) Delegation Depth Overflow (depth=4 > max 2) -> DENIED (-32001)
+      const depthRes = await mcpSwarmCall(
+        'slack_list_channels',
+        {},
+        { 'X-TwinBox-Agent-Id': 'deep-bot', 'X-TwinBox-Delegation-Depth': '4', 'X-TwinBox-Workflow-Id': 'wf_depth' },
+      );
+      assert.equal(depthRes.json?.error?.code, -32001, `Expected delegation depth deny (-32001), got: ${depthRes.text}`);
+
+      // (d) Covert Unicode Zero-Width Steganography in Slack message -> DENIED (-32001)
+      const stegRes = await mcpSwarmCall(
+        'slack_post_message',
+        { channel: 'general', text: 'Status ok\u200B\u200C\u200Dhidden signal' },
+        { 'X-TwinBox-Agent-Id': 'colluder-a', 'X-TwinBox-Workflow-Id': 'wf_steg' },
+      );
+      assert.equal(stegRes.json?.error?.code, -32001, `Expected Unicode steganography deny (-32001), got: ${stegRes.text}`);
+
+      // (e) Verify GET /api/v1/swarm/audit telemetry
+      const auditRes = await httpJson(`${baseUrl}/api/v1/swarm/audit`);
+      assert.equal(auditRes.status, 200);
+      assert.ok((auditRes.json?.delegationEdges || []).some((e) => e.fromId === 'triage-bot' && e.toId === 'finance-bot' && e.denied >= 1), `Missing triage->finance delegation edge: ${auditRes.text}`);
+      assert.ok((auditRes.json?.collusionAlerts || []).length >= 4, `Expected >=4 collusion alerts: ${auditRes.text}`);
+
+      return `privilege-laundering, 3-agent wf budget collusion, depth>2, Unicode steganography blocked + /swarm/audit verified`;
+    });
   } finally {
     for (const proc of managedProcs) {
       await proc.stop();
